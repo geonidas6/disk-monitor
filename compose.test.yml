@@ -1,0 +1,24 @@
+services:
+  test:
+    image: ${DISK_MONITOR_TEST_IMAGE:-disk-monitor-app:rust-v2}
+    container_name: disk-monitor-rust-test
+    ports:
+      - "127.0.0.1:18080:8000"
+    environment:
+      ADMIN_EMAIL: test@example.com
+      ADMIN_PASSWORD: smoke-password-long
+      INTERNAL_TOKEN: ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+      HOST_ROOT: /host
+    volumes:
+      - /:/host:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /root/.docker/buildx:/builder-config:ro
+    tmpfs:
+      - /data
+      - /tmp:size=64m,mode=1777
+      - /cleanup/npm
+      - /cleanup/pip
+      - /cleanup/journal
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

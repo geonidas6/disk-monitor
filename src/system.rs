@@ -1,0 +1,396 @@
+use serde_json::{json, Value};
+use std::{
+    ffi::CString,
+    time::{Duration, SystemTime},
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+// No shell, bounded output, explicit timeout, child killed on cancellation.
+pub async fn run(program: &str, args: &[&str], seconds: u64) -> Result<String> {
+    let (out, error) = capture(program, args, seconds).await?;
+    match error {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
+async fn capture(program: &str, args: &[&str], seconds: u64) -> Result<(String, Option<String>)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let mut stdout = child.stdout.take().unwrap().take(4 * 1024 * 1024);
+    let mut stderr = child.stderr.take().unwrap().take(256 * 1024);
+    let operation = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (status, a, b) = tokio::join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        );
+        a.map_err(|e| e.to_string())?;
+        b.map_err(|e| e.to_string())?;
+        let status = status.map_err(|e| e.to_string())?;
+        let error = if !status.success() {
+            Some(format!(
+                "{program}: {}",
+                String::from_utf8_lossy(&err)
+                    .chars()
+                    .take(2000)
+                    .collect::<String>()
+            ))
+        } else {
+            None
+        };
+        Ok((String::from_utf8_lossy(&out).trim().to_owned(), error))
+    };
+    match tokio::time::timeout(Duration::from_secs(seconds), operation).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!(
+                "{program}: délai dépassé ({seconds}s), résultat potentiellement partiel"
+            ))
+        }
+    }
+}
+
+pub fn disk(root: &str) -> Result<Value> {
+    let path = CString::new(root).map_err(|e| e.to_string())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stat = unsafe { stat.assume_init() };
+    let total = stat.f_blocks.saturating_mul(stat.f_frsize);
+    let used = (stat.f_blocks - stat.f_bfree).saturating_mul(stat.f_frsize);
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    let denominator = used + free;
+    Ok(
+        json!({"total":total,"used":used,"free":free,"reserved":(stat.f_bfree-stat.f_bavail)*stat.f_frsize,
+        "use_percent": if denominator>0 {used as f64 * 100.0 / denominator as f64} else {0.0},
+        "inodes_total":stat.f_files,"inodes_free":stat.f_favail}),
+    )
+}
+
+pub fn size(s: &str) -> u64 {
+    let token = s.split_whitespace().next().unwrap_or("");
+    let split = token
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(token.len());
+    let (n, u) = token.split_at(split);
+    let factor: f64 = match u.to_ascii_uppercase().as_str() {
+        "B" | "" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "KIB" => 1024.0,
+        "MIB" => 1048576.0,
+        "GIB" => 1073741824.0,
+        _ => return 0,
+    };
+    n.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * factor) as u64)
+        .unwrap_or(0)
+}
+
+pub fn lines_json(s: &str) -> Result<Vec<Value>> {
+    s.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|e| e.to_string()))
+        .collect()
+}
+
+pub async fn builders() -> Result<Vec<String>> {
+    let output = run("docker", &["buildx", "ls", "--format", "json"], 25).await?;
+    let mut names = Vec::new();
+    for v in lines_json(&output)? {
+        let Some(name) = v["Name"].as_str() else {
+            continue;
+        };
+        let local = v["Nodes"].as_array().is_some_and(|nodes| {
+            !nodes.is_empty()
+                && nodes.iter().all(|node| {
+                    matches!(
+                        node["Endpoint"].as_str(),
+                        Some("default" | "unix:///var/run/docker.sock")
+                    )
+                })
+        });
+        if local
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+pub async fn stats(root: &str) -> Result<Value> {
+    let mut stats = disk(root)?;
+    let output = run("docker", &["system", "df", "--format", "json"], 60).await;
+    stats["docker"] = match output {
+        Ok(s) => json!({"summary":lines_json(&s)?}),
+        Err(e) => json!({"error":e}),
+    };
+    Ok(stats)
+}
+
+pub async fn analysis(root: &str) -> Value {
+    let docker = async {
+        let (c, v, i) = tokio::join!(
+            run(
+                "docker",
+                &["ps", "-a", "--no-trunc", "--format", "json"],
+                30
+            ),
+            run(
+                "docker",
+                &[
+                    "volume",
+                    "ls",
+                    "--filter",
+                    "dangling=true",
+                    "--format",
+                    "json"
+                ],
+                30
+            ),
+            run(
+                "docker",
+                &[
+                    "image",
+                    "ls",
+                    "--filter",
+                    "dangling=true",
+                    "--no-trunc",
+                    "--format",
+                    "json"
+                ],
+                30
+            )
+        );
+        json!({"containers":c.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v)),
+            "unattached_volumes":v.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v)),
+            "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v))})
+    };
+    let cache = async {
+        let mut result = Vec::new();
+        match builders().await {
+            Ok(names) => {
+                for name in names {
+                    let value = match run(
+                        "docker",
+                        &["buildx", "du", "--builder", &name, "--format", "json"],
+                        60,
+                    )
+                    .await
+                    {
+                        Ok(s) => match lines_json(&s) {
+                            Ok(records) => {
+                                let reclaimable: u64 = records
+                                    .iter()
+                                    .filter(|r| r["Reclaimable"] == true && r["Shared"] != true)
+                                    .map(|r| size(r["Size"].as_str().unwrap_or("")))
+                                    .sum();
+                                json!({"builder":name,"reclaimable_unshared_bytes":reclaimable,"records":records})
+                            }
+                            Err(e) => json!({"builder":name,"error":e}),
+                        },
+                        Err(e) => json!({"builder":name,"error":e}),
+                    };
+                    result.push(value);
+                }
+            }
+            Err(e) => result.push(json!({"error":e})),
+        }
+        result
+    };
+    let directories = async {
+        let mut result = Vec::new();
+        let mut warnings = Vec::new();
+        for dir in ["/opt", "/root", "/var/lib", "/var/log"] {
+            let path = format!("{}{dir}", root.trim_end_matches('/'));
+            match capture("du", &["-x", "-B1", "--max-depth=1", &path], 60).await {
+                Ok((out, error)) => {
+                    if let Some(ref error) = error {
+                        warnings.push(json!({"path":dir,"error":error}));
+                    }
+                    for line in out.lines() {
+                        if let Some((bytes, path)) = line.split_once('\t') {
+                            result.push(json!({"path":path.strip_prefix(root.trim_end_matches('/')).unwrap_or(path),"bytes":bytes.parse::<u64>().unwrap_or(0),"partial":error.is_some()}));
+                        }
+                    }
+                }
+                Err(e) => warnings.push(json!({"path":dir,"error":e})),
+            }
+        }
+        result.sort_by_key(|v| std::cmp::Reverse(v["bytes"].as_u64().unwrap_or(0)));
+        result.truncate(40);
+        result.extend(warnings);
+        result
+    };
+    let (docker, builders, directories) = tokio::join!(docker, cache, directories);
+    json!({"docker":docker,"builders":builders,"directories":directories,
+        "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
+}
+
+// Capability-relative traversal: links cannot escape the two dedicated cache mounts.
+// Only regular, single-link files with old access AND modification dates are eligible.
+pub fn cache_files(root: &str, delete: bool) -> Result<Value> {
+    use cap_std::{ambient_authority, fs::Dir};
+    fn walk(
+        dir: &Dir,
+        cutoff: SystemTime,
+        delete: bool,
+        count: &mut u64,
+        bytes: &mut u64,
+        visited: &mut u64,
+        start: std::time::Instant,
+    ) -> Result<()> {
+        for entry in dir.entries().map_err(|e| e.to_string())? {
+            *visited += 1;
+            if *visited > 200_000 || start.elapsed() > Duration::from_secs(30) {
+                return Err("Limite de parcours atteinte; résultat potentiellement partiel".into());
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                walk(
+                    &dir.open_dir(entry.file_name()).map_err(|e| e.to_string())?,
+                    cutoff,
+                    delete,
+                    count,
+                    bytes,
+                    visited,
+                    start,
+                )?;
+            } else if kind.is_file() {
+                let m = entry.metadata().map_err(|e| e.to_string())?;
+                use cap_std::fs::MetadataExt;
+                if m.nlink() != 1 {
+                    continue;
+                }
+                if m.modified().map(|t| t.into_std() < cutoff).unwrap_or(false)
+                    && m.accessed().map(|t| t.into_std() < cutoff).unwrap_or(false)
+                {
+                    if delete {
+                        dir.remove_file(entry.file_name())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    *count += 1;
+                    *bytes += m.blocks() * 512;
+                }
+            }
+        }
+        Ok(())
+    }
+    let canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    if canonical != std::path::Path::new(root) {
+        return Err("Racine de cache indirecte interdite".into());
+    }
+    let dir = Dir::open_ambient_dir(root, ambient_authority()).map_err(|e| e.to_string())?;
+    let (mut count, mut bytes, mut visited) = (0, 0, 0);
+    walk(
+        &dir,
+        SystemTime::now() - Duration::from_secs(7 * 86400),
+        delete,
+        &mut count,
+        &mut bytes,
+        &mut visited,
+        std::time::Instant::now(),
+    )?;
+    Ok(json!({"files":count,"bytes":bytes}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sizes() {
+        assert_eq!(size("1.5GB (30%)"), 1_500_000_000);
+        assert_eq!(size("2MiB"), 2_097_152);
+        assert_eq!(size("oops"), 0);
+    }
+    #[test]
+    fn disk_real() {
+        let v = disk("/").unwrap();
+        assert!(v["total"].as_u64().unwrap() > 0);
+        assert!(v["free"].as_u64().unwrap() <= v["total"].as_u64().unwrap());
+    }
+    #[test]
+    fn cache_protects_links_and_recent_files() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("recent");
+        std::fs::write(&file, b"keep").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", root.join("escape")).unwrap();
+        assert_eq!(
+            cache_files(root.to_str().unwrap(), true).unwrap()["files"],
+            0
+        );
+        assert!(file.exists());
+        assert!(root.join("escape").symlink_metadata().is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_removes_only_old_single_link_files() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let old = root.join("old");
+        let linked = root.join("linked");
+        for path in [&old, &linked] {
+            std::fs::write(path, b"cache content").unwrap();
+            let time = SystemTime::now() - Duration::from_secs(10 * 86400);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(time)
+                        .set_modified(time),
+                )
+                .unwrap();
+        }
+        std::fs::hard_link(&linked, root.join("hardlink")).unwrap();
+        assert_eq!(
+            cache_files(root.to_str().unwrap(), false).unwrap()["files"],
+            1
+        );
+        assert!(old.exists());
+        assert_eq!(
+            cache_files(root.to_str().unwrap(), true).unwrap()["files"],
+            1
+        );
+        assert!(!old.exists());
+        assert!(linked.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn commands_report_failure_and_timeout() {
+        assert!(run("false", &[], 5).await.is_err());
+        assert!(run("sleep", &["10"], 1)
+            .await
+            .unwrap_err()
+            .contains("délai dépassé"));
+    }
+}

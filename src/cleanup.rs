@@ -1,0 +1,326 @@
+use crate::{
+    system::{self, Result},
+    App,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn catalog() -> Value {
+    json!([
+        {"action":"safe","title":"Nettoyage prudent complet","risk":"safe","description":"Caches de build inutilisés depuis 24 h, images dangling de plus de 7 jours, caches npm/pip anciens et journaux archivés au-delà de 200 Mo."},
+        {"action":"docker_builder","title":"Caches de tous les builders Docker","risk":"safe","description":"Builders locaux seulement. Cache inutilisé depuis 24 h ; prochaines constructions plus lentes."},
+        {"action":"docker_images","title":"Images dangling anciennes","risk":"safe","description":"Images sans tag de plus de 7 jours. Docker protège celles utilisées par un conteneur."},
+        {"action":"npm","title":"Cache npm ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
+        {"action":"pip","title":"Cache pip ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
+        {"action":"logs","title":"Journaux archivés","risk":"caution","description":"Vacuum natif systemd, conserve 200 Mo. Les anciennes traces supprimées ne sont pas récupérables."},
+        {"action":"docker_containers","title":"Conteneurs arrêtés sélectionnés","risk":"danger","description":"Sélection explicite d’identifiants. La couche inscriptible sera perdue. Les volumes sont conservés."},
+        {"action":"docker_volumes","title":"Volumes détachés sélectionnés","risk":"danger","description":"Sélection explicite de noms : suppression définitive des données, même si un ancien projet les référence."}
+    ])
+}
+pub fn safe(action: &str) -> bool {
+    matches!(
+        action,
+        "safe" | "docker_builder" | "docker_images" | "npm" | "pip" | "logs" | "docker_prune"
+    )
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub action: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: String,
+    pub action: String,
+    pub targets: Vec<String>,
+    pub expires: u64,
+    pub confirmation: String,
+    pub details: Value,
+}
+
+pub async fn preview(app: &App, req: Request) -> Result<Plan> {
+    let mut details = json!({"policy":"Les ressources sont revérifiées à l’exécution. Estimation ≠ gain garanti."});
+    let mut targets = req.targets;
+    if !safe(&req.action) {
+        if !matches!(req.action.as_str(), "docker_containers" | "docker_volumes") {
+            return Err("Action non prise en charge".into());
+        }
+        if targets.is_empty() || targets.len() > 100 {
+            return Err("Sélectionnez entre 1 et 100 ressources".into());
+        }
+        targets.sort();
+        targets.dedup();
+        for target in &targets {
+            validate_target(target)?;
+        }
+        let mut resources = Vec::new();
+        for target in &targets {
+            resources.push(inspect(&req.action, target).await?);
+        }
+        details["resources"] = json!(resources);
+    } else {
+        if !targets.is_empty() {
+            return Err("Cette action ne prend pas de cibles".into());
+        }
+        if req.action == "npm" || req.action == "pip" {
+            let path = format!("/cleanup/{}", req.action);
+            details["estimate"] =
+                tokio::task::spawn_blocking(move || system::cache_files(&path, false))
+                    .await
+                    .map_err(|e| e.to_string())??;
+        }
+        if req.action == "docker_builder" || req.action == "safe" || req.action == "docker_prune" {
+            details["builders"] = json!(system::builders().await?);
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let confirmation = if safe(&req.action) {
+        "NETTOYER".to_owned()
+    } else {
+        format!("SUPPRIMER {}", targets.join(","))
+    };
+    let plan = Plan {
+        id,
+        action: req.action,
+        targets,
+        expires: now() + 600,
+        confirmation,
+        details,
+    };
+    let conn = app.db()?;
+    conn.execute("DELETE FROM cleanup_plans WHERE expires < ?1", [now()])
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO cleanup_plans(id,payload,expires) VALUES(?1,?2,?3)",
+        rusqlite::params![plan.id, serde_json::to_string(&plan).unwrap(), plan.expires],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(plan)
+}
+pub fn validate_target(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s.len() > 128
+        || s.starts_with('-')
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    {
+        Err("Identifiant de ressource invalide".into())
+    } else {
+        Ok(())
+    }
+}
+async fn inspect(action: &str, target: &str) -> Result<Value> {
+    if action == "docker_containers" {
+        if target.len() != 64 || !target.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Identifiant complet du conteneur requis".into());
+        }
+        let out = system::run(
+            "docker",
+            &[
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                "{{json .}}",
+                target,
+            ],
+            30,
+        )
+        .await?;
+        let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        let status = v["State"]["Status"].as_str().unwrap_or("");
+        if !matches!(status, "exited" | "created" | "dead") {
+            return Err(format!("Conteneur actif ou état non admissible : {target}"));
+        }
+        Ok(json!({"id":target,"name":v["Name"],"state":status,"mounts":v["Mounts"]}))
+    } else {
+        let out = system::run(
+            "docker",
+            &["volume", "ls", "-q", "--filter", "dangling=true"],
+            30,
+        )
+        .await?;
+        if !out.lines().any(|s| s == target) {
+            return Err(format!("Volume absent ou utilisé : {target}"));
+        }
+        let out = system::run("docker", &["volume", "inspect", target], 30).await?;
+        let v: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        if v[0]["Driver"] != "local" || v[0]["Options"].as_object().is_some_and(|o| !o.is_empty()) {
+            return Err("Volume externe ou avec options : exclu du nettoyage".into());
+        }
+        Ok(
+            json!({"name":target,"labels":v[0]["Labels"],"created":v[0]["CreatedAt"],"warning":"Données persistantes, suppression irréversible"}),
+        )
+    }
+}
+
+pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
+    let _guard = app
+        .cleanup
+        .try_lock()
+        .map_err(|_| "Un nettoyage est déjà en cours".to_string())?;
+    let before = system::disk(&app.root)?;
+    let history_id = {
+        let mut db = app.db()?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let count = tx
+            .execute(
+                "DELETE FROM cleanup_plans WHERE id=?1 AND expires>=?2",
+                rusqlite::params![plan.id, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        if count != 1 {
+            return Err("Aperçu expiré ou déjà exécuté".into());
+        }
+        tx.execute("INSERT INTO cleanup_history(action,status,details,created_at) VALUES(?1,'running',?2,?3)",rusqlite::params![plan.action,format!("acteur={actor}; cibles={:?}",plan.targets),chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+        id
+    };
+    let mut steps = Vec::new();
+    if !safe(&plan.action) {
+        for target in &plan.targets {
+            let result = match inspect(&plan.action, target).await {
+                Ok(current) => {
+                    if !plan.details["resources"]
+                        .as_array()
+                        .is_some_and(|rows| rows.contains(&current))
+                    {
+                        steps.push(step(
+                            target,
+                            Err("Ressource modifiée depuis l’aperçu : refaire l’analyse".into()),
+                        ));
+                        continue;
+                    }
+                    if plan.action == "docker_containers" {
+                        system::run("docker", &["container", "rm", target], 60).await
+                    } else {
+                        system::run("docker", &["volume", "rm", target], 60).await
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            steps.push(step(target, result));
+        }
+    } else {
+        let actions: Vec<&str> = if plan.action == "safe" || plan.action == "docker_prune" {
+            vec!["docker_builder", "docker_images", "npm", "pip", "logs"]
+        } else {
+            vec![&plan.action]
+        };
+        for action in actions {
+            if action == "docker_builder" {
+                match system::builders().await {
+                    Ok(names) => {
+                        for name in names {
+                            // Only local engines are in this deployment's Docker context.
+                            steps.push(step(
+                                &format!("builder:{name}"),
+                                system::run(
+                                    "docker",
+                                    &[
+                                        "buildx",
+                                        "prune",
+                                        "--builder",
+                                        &name,
+                                        "--all",
+                                        "--force",
+                                        "--filter",
+                                        "until=24h",
+                                    ],
+                                    300,
+                                )
+                                .await,
+                            ));
+                        }
+                    }
+                    Err(e) => steps.push(step(action, Err(e))),
+                }
+            } else {
+                let result = match action {
+                    "docker_images" => {
+                        system::run(
+                            "docker",
+                            &["image", "prune", "--force", "--filter", "until=168h"],
+                            120,
+                        )
+                        .await
+                    }
+                    "logs" => {
+                        system::run(
+                            "journalctl",
+                            &["--directory=/cleanup/journal", "--vacuum-size=200M"],
+                            60,
+                        )
+                        .await
+                    }
+                    "npm" | "pip" => {
+                        let path = format!("/cleanup/{action}");
+                        tokio::task::spawn_blocking(move || system::cache_files(&path, true))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                            .map(|v| v.to_string())
+                    }
+                    _ => Err("Action interdite".into()),
+                };
+                steps.push(step(action, result));
+            }
+        }
+    }
+    let after = system::disk(&app.root);
+    let freed = after
+        .as_ref()
+        .ok()
+        .and_then(|v| v["free"].as_u64())
+        .unwrap_or(0)
+        .saturating_sub(before["free"].as_u64().unwrap_or(0));
+    let ok = after.is_ok() && steps.iter().all(|v| v["ok"] == true);
+    let details = json!({"actor":actor,"steps":steps,"measurement":"Différence réelle de l’espace disponible ; les écritures concurrentes peuvent influencer ce chiffre.","after":after.ok()});
+    app.db()?
+        .execute(
+            "UPDATE cleanup_history SET status=?1,space_freed_bytes=?2,details=?3 WHERE id=?4",
+            rusqlite::params![
+                if ok { "ok" } else { "partial" },
+                freed,
+                details.to_string(),
+                history_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"ok":ok,"action":plan.action,"freed":freed,"details":details}))
+}
+fn step(name: &str, result: Result<String>) -> Value {
+    match result {
+        Ok(out) => json!({"step":name,"ok":true,"output":out}),
+        Err(e) => json!({"step":name,"ok":false,"error":e}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn target_injection() {
+        for s in ["-f", "../../root", "a;b", "", "a\nb"] {
+            assert!(validate_target(s).is_err());
+        }
+        assert!(validate_target("my-volume_1").is_ok());
+    }
+    #[test]
+    fn automation_policy() {
+        assert!(!safe("docker_volumes"));
+        assert!(!safe("docker_containers"));
+        assert!(!safe("nvm"));
+        assert!(safe("safe"));
+    }
+}

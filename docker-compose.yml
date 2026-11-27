@@ -3,22 +3,26 @@
 
 services:
   app:
+    image: disk-monitor-app:rust-v2
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      JWT_SECRET: ${JWT_SECRET:-change-me-pls}
+      JWT_SECRET: ${JWT_SECRET:-}
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-}
       DB_PATH: /data/disk_monitor.db
       # The monitor must inspect the VPS, not its own overlay filesystem.
       HOST_ROOT: /host
-      PYTHONUNBUFFERED: "1"
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     volumes:
       - disk_data:/data
-      # Deliberately writable: cleanup actions are protected by admin auth and
-      # display their safety level before execution.
-      - /:/host:rw
+      - /:/host:ro
+      - /root/.npm/_cacache:/cleanup/npm:rw
+      - /root/.cache/pip:/cleanup/pip:rw
+      - /var/log/journal:/cleanup/journal:rw
+      - /root/.docker/buildx:/builder-config:ro
       # Docker socket pour permettre les commandes docker depuis le conteneur
       - /var/run/docker.sock:/var/run/docker.sock:ro
     labels:
@@ -29,6 +33,14 @@ services:
       - "traefik.http.services.disk_monitor.loadbalancer.server.port=8000"
     networks:
       - proxy_net
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 6m
 
 volumes:
   disk_data:

@@ -1,0 +1,24 @@
+[package]
+name = "disk-monitor"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+bcrypt = "0.17"
+jsonwebtoken = "9"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+libc = "0.2"
+cap-std = "3"
+subtle = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[profile.release]
+strip = true
+lto = "thin"
