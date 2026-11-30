@@ -3,7 +3,7 @@ use std::{
     ffi::CString,
     time::{Duration, SystemTime},
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{io::AsyncReadExt, process::Command, task::JoinSet};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -157,7 +157,7 @@ pub async fn analysis(root: &str) -> Value {
         let (c, v, i) = tokio::join!(
             run(
                 "docker",
-                &["ps", "-a", "--no-trunc", "--format", "json"],
+                &["ps", "-a", "--size", "--no-trunc", "--format", "json"],
                 30
             ),
             run(
@@ -186,8 +186,41 @@ pub async fn analysis(root: &str) -> Value {
                 30
             )
         );
-        json!({"containers":c.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v)),
-            "unattached_volumes":v.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v)),
+        let containers = c.and_then(|s| lines_json(&s)).map_or_else(|e| json!({"error":e}), |mut rows| {
+            for row in &mut rows {
+                row["size_bytes"] = json!(size(row["Size"].as_str().unwrap_or("")));
+            }
+            json!(rows)
+        });
+        let volumes = match v.and_then(|s| lines_json(&s)) {
+            Ok(rows) => {
+                let mut tasks = JoinSet::new();
+                for mut row in rows {
+                    let root = root.to_owned();
+                    tasks.spawn(async move {
+                        let name = row["Name"].as_str().unwrap_or("").to_owned();
+                        let safe = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+                        let bytes = if safe {
+                            let mountpoint = row["Mountpoint"].as_str().filter(|p| p.starts_with('/')).map(str::to_owned)
+                                .unwrap_or_else(|| format!("/var/lib/docker/volumes/{name}/_data"));
+                            let path = format!("{}{}", root.trim_end_matches('/'), mountpoint);
+                            run("du", &["-x", "-B1", "--summarize", "--", &path], 15).await.ok()
+                                .and_then(|out| out.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0)
+                        } else { 0 };
+                        row["size_bytes"] = json!(bytes);
+                        row
+                    });
+                }
+                let mut measured = Vec::new();
+                while let Some(result) = tasks.join_next().await {
+                    if let Ok(row) = result { measured.push(row); }
+                }
+                json!(measured)
+            }
+            Err(e) => json!({"error":e}),
+        };
+        json!({"containers":containers,
+            "unattached_volumes":volumes,
             "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v))})
     };
     let cache = async {
@@ -225,7 +258,7 @@ pub async fn analysis(root: &str) -> Value {
     let directories = async {
         let mut result = Vec::new();
         let mut warnings = Vec::new();
-        for dir in ["/opt", "/root", "/var/lib", "/var/log"] {
+        for dir in ["/tmp", "/opt", "/root", "/var/lib", "/var/log"] {
             let path = format!("{}{dir}", root.trim_end_matches('/'));
             match capture("du", &["-x", "-B1", "--max-depth=1", &path], 60).await {
                 Ok((out, error)) => {
@@ -249,6 +282,65 @@ pub async fn analysis(root: &str) -> Value {
     let (docker, builders, directories) = tokio::join!(docker, cache, directories);
     json!({"docker":docker,"builders":builders,"directories":directories,
         "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
+}
+
+pub fn remove_scanned_directory(root: &str, target: &str) -> Result<String> {
+    use cap_std::{ambient_authority, fs::Dir};
+    use std::path::{Component, Path};
+
+    let target_path = Path::new(target);
+    let relative = target_path
+        .strip_prefix("/")
+        .map_err(|_| "Chemin de dossier invalide".to_owned())?;
+    let parts: Vec<_> = relative.components().collect();
+    let allowed = match parts.as_slice() {
+        [Component::Normal(root), Component::Normal(name)] => {
+            let root = root.to_str().unwrap_or("");
+            let name = name.to_str().unwrap_or("");
+            ((root == "tmp") || (root == "root" && name != ".ssh") || (root == "opt" && name != "disk-monitor"))
+                && !name.is_empty()
+                && !name.chars().any(char::is_control)
+        }
+        [Component::Normal(var), Component::Normal(area), Component::Normal(name)] => {
+            let var = var.to_str().unwrap_or("");
+            let area = area.to_str().unwrap_or("");
+            let name = name.to_str().unwrap_or("");
+            var == "var"
+                && !name.is_empty()
+                && !name.chars().any(char::is_control)
+                && ((area == "lib" && !matches!(name, "docker" | "containerd" | "systemd" | "dpkg" | "apt" | "ucf"))
+                    || (area == "log" && name != "journal"))
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err("Ce dossier est hors des chemins nettoyables".into());
+    }
+    let full = Path::new(root).join(relative);
+    let metadata = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("La cible n’est pas un dossier normal".into());
+    }
+    let root_canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let parent_relative = relative
+        .parent()
+        .ok_or_else(|| "Dossier parent absent".to_owned())?;
+    let parent_canonical = std::fs::canonicalize(root_canonical.join(parent_relative))
+        .map_err(|e| e.to_string())?;
+    if !parent_canonical.starts_with(&root_canonical) {
+        return Err("Le chemin sort de la racine hôte".into());
+    }
+    let name = relative
+        .file_name()
+        .ok_or_else(|| "Nom de dossier absent".to_owned())?;
+    let root_dir = Dir::open_ambient_dir(root, ambient_authority()).map_err(|e| e.to_string())?;
+    let parent_dir = root_dir
+        .open_dir(parent_relative)
+        .map_err(|e| e.to_string())?;
+    parent_dir
+        .remove_dir_all(name)
+        .map_err(|e| e.to_string())?;
+    Ok("Dossier supprimé".to_owned())
 }
 
 // Capability-relative traversal: links cannot escape the two dedicated cache mounts.

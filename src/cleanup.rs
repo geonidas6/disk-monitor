@@ -18,6 +18,7 @@ pub fn catalog() -> Value {
         {"action":"docker_builder","title":"Caches de tous les builders Docker","risk":"safe","description":"Builders locaux seulement. Cache inutilisé depuis 24 h ; prochaines constructions plus lentes."},
         {"action":"docker_images","title":"Images dangling anciennes","risk":"safe","description":"Images sans tag de plus de 7 jours. Docker protège celles utilisées par un conteneur."},
         {"action":"docker_system_prune","title":"Docker system prune","risk":"danger","description":"Supprime les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Ne supprime pas les volumes. Les conteneurs arrêtés perdent leur couche inscriptible."},
+        {"action":"docker_system_prune_all","title":"Docker system prune --all","risk":"danger","description":"Comme system prune, et supprime aussi toutes les images non utilisées par un conteneur. Les volumes sont conservés ; les images devront être retéléchargées."},
         {"action":"npm","title":"Cache npm ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
         {"action":"pip","title":"Cache pip ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
         {"action":"logs","title":"Journaux archivés","risk":"caution","description":"Vacuum natif systemd, conserve 200 Mo. Les anciennes traces supprimées ne sont pas récupérables."},
@@ -50,11 +51,29 @@ pub struct Plan {
 pub async fn preview(app: &App, req: Request) -> Result<Plan> {
     let mut details = json!({"policy":"Les ressources sont revérifiées à l’exécution. Estimation ≠ gain garanti."});
     let mut targets = req.targets;
-    if req.action == "docker_system_prune" {
+    if matches!(req.action.as_str(), "docker_system_prune" | "docker_system_prune_all") {
         if !targets.is_empty() {
             return Err("Cette action ne prend pas de cibles".into());
         }
-        details["policy"] = json!("Purge Docker native : les ressources correspondant aux règles Docker au moment de l’exécution seront supprimées.");
+        details["policy"] = json!(if req.action == "docker_system_prune_all" {
+            "Purge Docker native avec --all : supprime aussi les images non utilisées par un conteneur ; conserve les volumes."
+        } else {
+            "Purge Docker native : supprime les conteneurs arrêtés, réseaux et images dangling, ainsi que les caches de build ; conserve les volumes."
+        });
+    } else if req.action == "directory" {
+        if targets.len() != 1 {
+            return Err("Sélectionnez un seul dossier analysé".into());
+        }
+        details["resources"] = json!([inspect_directory(&app.root, &targets[0]).await?]);
+    } else if req.action == "docker_builder" && !targets.is_empty() {
+        if targets.len() != 1 || validate_target(&targets[0]).is_err() {
+            return Err("Un seul nom de builder local est autorisé".into());
+        }
+        let names = system::builders().await?;
+        if !names.contains(&targets[0]) {
+            return Err("Builder local absent ou non admissible".into());
+        }
+        details["builders"] = json!([targets[0]]);
     } else if !safe(&req.action) {
         if !matches!(req.action.as_str(), "docker_containers" | "docker_volumes") {
             return Err("Action non prise en charge".into());
@@ -88,7 +107,11 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let confirmation = if req.action == "docker_system_prune" {
+    let confirmation = if req.action == "directory" {
+        format!("SUPPRIMER {}", targets.join(","))
+    } else if req.action == "docker_system_prune_all" {
+        "PURGER DOCKER ET IMAGES".to_owned()
+    } else if req.action == "docker_system_prune" {
         "PURGER DOCKER".to_owned()
     } else if safe(&req.action) {
         "NETTOYER".to_owned()
@@ -124,6 +147,41 @@ pub fn validate_target(s: &str) -> Result<()> {
         Err("Identifiant de ressource invalide".into())
     } else {
         Ok(())
+    }
+}
+async fn inspect_directory(root: &str, target: &str) -> Result<Value> {
+    validate_directory_target(target)?;
+    let path = std::path::Path::new(root).join(target.trim_start_matches('/'));
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("La cible n’est pas un dossier normal".into());
+    }
+    let full = path.to_str().ok_or_else(|| "Chemin invalide".to_owned())?;
+    let output = system::run("du", &["-x", "-B1", "--summarize", "--", full], 60).await?;
+    let bytes = output
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| "Taille du dossier indisponible".to_owned())?;
+    Ok(json!({"path":target,"bytes":bytes}))
+}
+fn validate_directory_target(target: &str) -> Result<()> {
+    if !target.starts_with('/') || target.contains(char::from(92)) || target.contains(char::from(0)) {
+        return Err("Chemin de dossier invalide".into());
+    }
+    let parts: Vec<&str> = target.split('/').filter(|part| !part.is_empty()).collect();
+    let allowed = match parts.as_slice() {
+        ["tmp", name] => !name.is_empty() && *name != "." && *name != ".." && !name.chars().any(char::is_control),
+        ["root", name] => !matches!(*name, "." | ".." | ".ssh") && !name.is_empty() && !name.chars().any(char::is_control),
+        ["opt", name] => !matches!(*name, "." | ".." | "disk-monitor") && !name.is_empty() && !name.chars().any(char::is_control),
+        ["var", "lib", name] => !matches!(*name, "." | ".." | "docker" | "containerd" | "systemd" | "dpkg" | "apt" | "ucf") && !name.is_empty() && !name.chars().any(char::is_control),
+        ["var", "log", name] => !matches!(*name, "." | ".." | "journal") && !name.is_empty() && !name.chars().any(char::is_control),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("Ce dossier est hors des chemins nettoyables ou géré par le système".into())
     }
 }
 async fn inspect(action: &str, target: &str) -> Result<Value> {
@@ -195,9 +253,14 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
         id
     };
     let mut steps = Vec::new();
-    if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes") {
+    if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes" | "directory") {
         for target in &plan.targets {
-            let result = match inspect(&plan.action, target).await {
+            let current = if plan.action == "directory" {
+                inspect_directory(&app.root, target).await
+            } else {
+                inspect(&plan.action, target).await
+            };
+            let result = match current {
                 Ok(current) => {
                     if !plan.details["resources"]
                         .as_array()
@@ -211,8 +274,10 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                     }
                     if plan.action == "docker_containers" {
                         system::run("docker", &["container", "rm", target], 60).await
-                    } else {
+                    } else if plan.action == "docker_volumes" {
                         system::run("docker", &["volume", "rm", target], 60).await
+                    } else {
+                        system::remove_scanned_directory(&app.root, target)
                     }
                 }
                 Err(e) => Err(e),
@@ -229,7 +294,12 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
             if action == "docker_builder" {
                 match system::builders().await {
                     Ok(names) => {
-                        for name in names {
+                        if !plan.targets.is_empty() && !plan.targets.iter().all(|target| names.contains(target)) {
+                            steps.push(step(action, Err("Builder modifié depuis l’analyse : relancez l’analyse".into())));
+                            continue;
+                        }
+                        let selected = if plan.targets.is_empty() { names } else { plan.targets.clone() };
+                        for name in selected {
                             // Only local engines are in this deployment's Docker context.
                             steps.push(step(
                                 &format!("builder:{name}"),
@@ -265,6 +335,9 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                     }
                     "docker_system_prune" => {
                         system::run("docker", &["system", "prune", "--force"], 300).await
+                    }
+                    "docker_system_prune_all" => {
+                        system::run("docker", &["system", "prune", "--all", "--force"], 300).await
                     }
                     "logs" => {
                         system::run(

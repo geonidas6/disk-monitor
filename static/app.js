@@ -2,16 +2,13 @@
 const $ = id => document.getElementById(id);
 const views = {
   overview: ['Vue d’ensemble', 'VOTRE SERVEUR, EN UN COUP D’ŒIL', 'L’essentiel pour garder un stockage en bonne santé.'],
-  cleanup: ['Nettoyage', 'DE LA PLACE POUR L’ESSENTIEL', 'Choisissez ce que vous souhaitez libérer, à votre rythme.'],
-  analysis: ['Analyse du stockage', 'COMPRENDRE VOTRE ESPACE', 'Identifiez ce qui occupe votre disque avant de décider.'],
   activity: ['Activité', 'CHAQUE ACTION LAISSE UNE TRACE', 'Retrouvez les résultats et les détails de vos nettoyages.'],
   settings: ['Paramètres', 'À VOTRE RYTHME', 'Configurez la surveillance et la planification du serveur.']
 };
-const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneurs arrêtés', docker_volumes: 'Volumes détachés', cronicle_redeploy: 'Synchronisation Cronicle' };
+const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', docker_system_prune_all: 'Docker system prune --all', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneur arrêté', docker_volumes: 'Volume détaché', directory: 'Dossier lourd', cronicle_redeploy: 'Synchronisation Cronicle' };
 const statuses = {ok:'Terminé',partial:'Partiel',error:'Échec',running:'En cours',interrupted:'Interrompu'};
 let token = sessionStorage.getItem('disk-token') || '', plan = null, currentView = 'overview';
 let historyRows = [], actionCatalog = [], refreshing = false, expiryTimer = null, toastTimer = null, executionBusy = false;
-let analysisStale = false;
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -72,16 +69,15 @@ function setView(name,focus=false) {
   $('pageEyebrow').textContent=views[name][1];$('pageDescription').textContent=views[name][2];
   if(location.hash!=='#'+name) window.history.replaceState(null,'','#'+name);
   if(focus){window.scrollTo(0,0);$('pageTitle').focus({preventScroll:true});}
-  if(name==='analysis'&&analysisStale&&token){analysisStale=false;analyze().catch(e=>{analysisStale=true;note(e.message,true);});}
 }
 function show(logged) {
   $('auth').classList.toggle('hidden',logged);$('app').classList.toggle('hidden',!logged);
   document.querySelector('.skip-link').href=logged?'#pageTitle':'#email';
 }
 function logout(announce=true) {
-  token='';sessionStorage.removeItem('disk-token');plan=null;analysisStale=false;clearInterval(expiryTimer);
+  token='';sessionStorage.removeItem('disk-token');plan=null;clearInterval(expiryTimer);
   if($('preview').open)$('preview').close();
-  show(false);$('accountEmail').textContent='';$('inventory').replaceChildren(empty('Une nouvelle analyse vous attend.','Connectez-vous et lancez une analyse pour explorer le stockage.'));
+  show(false);$('accountEmail').textContent='';$('inventory').replaceChildren(empty('Lancez une analyse pour examiner le stockage.','Aucune suppression ne démarre sans votre confirmation.'));$('analysisResults').classList.add('hidden');
   $('history').replaceChildren();$('recentHistory').replaceChildren();$('metrics').replaceChildren();
   historyRows=[];actionCatalog=[];$('dashboardData').classList.add('hidden');$('dashboardLoading').classList.remove('hidden');
   window.scrollTo(0,0);if(announce)note('Vous êtes déconnecté.');
@@ -139,29 +135,34 @@ function renderHistory() {
 
 async function loadActions(){
   actionCatalog=await api('/disks/actions');
-  $('actions').replaceChildren(...actionCatalog.map(action=>{
-    const card=el('article',undefined,'action-card '+(action.action==='safe'?'featured':action.risk==='danger'?'sensitive':''));
-    const top=el('div',undefined,'action-top'),symbol=el('span',undefined,'soft-icon');symbol.append(icon(action.risk==='danger'?'box':action.action==='logs'?'file':'spark'));
-    top.append(symbol,badge(action.risk==='danger'?'Données sensibles':action.risk==='caution'?'À vérifier':action.action==='safe'?'Recommandé':'Caches uniquement',action.risk==='danger'?'danger':action.risk==='caution'?'caution':''));
-    card.append(top,el('h3',action.title),el('p',action.description));
-    const selection=['docker_containers','docker_volumes'].includes(action.action);
-    const b=el('button',selection?'Choisir les ressources':'Voir l’aperçu','button '+(action.action==='safe'?'primary':'secondary'));b.type='button';
-    b.onclick=()=>selection?setView('analysis',true):busy(b,()=>getPlan(action.action));card.append(b);return card;
+  const quick=['docker_images','docker_system_prune','docker_system_prune_all','npm','pip','logs'];
+  $('actions').replaceChildren(...actionCatalog.filter(action=>quick.includes(action.action)).map(action=>{
+    const b=el('button',undefined,'quick-action '+(action.risk==='danger'?'quick-action-danger':''));b.type='button';
+    b.append(el('strong',action.title),el('small',action.description));b.onclick=()=>busy(b,()=>getPlan(action.action));return b;
   }));
+}
+function commandFor(action,targets=[]){
+  const target=targets[0]||'';
+  if(action==='docker_containers')return 'docker container rm '+target;
+  if(action==='docker_volumes')return 'docker volume rm '+target;
+  if(action==='directory'){const path='/host'+target;return 'rm -rf -- '+"'"+path.replaceAll("'","'\\''")+"'";}
+  if(action==='docker_builder')return 'docker buildx prune --builder '+(target||'<tous les builders locaux>')+' --all --force --filter until=24h';
+  return ({safe:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_prune:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_images:'docker image prune --force --filter until=168h',docker_system_prune:'docker system prune --force',docker_system_prune_all:'docker system prune --all --force',npm:'nettoyage contrôlé du cache npm',pip:'nettoyage contrôlé du cache pip',logs:'journalctl --vacuum-size=200M'})[action]||action;
 }
 async function getPlan(action,targets=[]) {
   const preview=await api('/disks/cleanup/preview',{action,targets});
-  if(!token)return;plan=preview;const sensitive=['docker_containers','docker_volumes','docker_system_prune'].includes(plan.action);
+  if(!token)return;plan=preview;const sensitive=['directory','docker_containers','docker_volumes','docker_system_prune','docker_system_prune_all'].includes(plan.action);
   $('preview').classList.toggle('dialog-danger',sensitive);$('planTitle').textContent=actionNames[plan.action]||'Aperçu du nettoyage';
-  $('planDescription').textContent=actionCatalog.find(a=>a.action===plan.action)?.description||'Vérifiez les ressources et confirmez votre choix.';
-  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune'?'Docker supprimera les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Les volumes seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
-  if(['docker_containers','docker_volumes'].includes(plan.action)){summary.prepend(el('p','Ces ressources seront supprimées définitivement. Vérifiez chaque cible avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
-  else if(plan.action!=='docker_system_prune')summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
+  $('planDescription').textContent=plan.action==='directory'?'Suppression récursive définitive du dossier mesuré sur l’hôte. Vérifiez le chemin exact.':actionCatalog.find(a=>a.action===plan.action)?.description||'Vérifiez les ressources et confirmez votre choix.';
+  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune_all'?'Docker supprimera les ressources inutilisées et toutes les images non utilisées. Les volumes seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
+  if(['directory','docker_containers','docker_volumes'].includes(plan.action)){summary.prepend(el('p','Cette cible sera supprimée définitivement. Vérifiez le chemin ou la ressource avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
+  else if(!['docker_system_prune','docker_system_prune_all'].includes(plan.action))summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
   if(plan.details?.estimate)summary.append(el('p',plan.details.estimate.files+' fichiers admissibles · '+bytes(plan.details.estimate.bytes)+' estimés.'));
   if(plan.details?.builders)summary.append(el('p','Builders analysés : '+plan.details.builders.join(', ')));
   summary.append(el('p','Le gain réel dépend des données admissibles au moment de l’exécution.'));
   $('planDetails').textContent=JSON.stringify(plan,null,2);$('confirmText').textContent='Pour confirmer, recopiez ce texte :';
-  $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent=sensitive?'Confirmer la purge':'Confirmer le nettoyage';$('confirm').disabled=true;
+  $('terminalCommand').textContent='$ '+commandFor(plan.action,plan.targets);$('terminalResult').textContent='En attente de confirmation…';
+  $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent='Exécuter la commande';$('confirm').disabled=true;
   $('preview').querySelector('details').open=false;inlineError('planError','');
   clearInterval(expiryTimer);updateExpiry();expiryTimer=setInterval(updateExpiry,1000);$('preview').showModal();
 }
@@ -171,39 +172,33 @@ function closePreview(){if(executionBusy)return;$('preview').close();clearInterv
 
 async function analyze(){
   $('analysisProgress').classList.remove('hidden');
+  $('analyze').disabled=true;
   try{const data=await api('/disks/analysis');if(!token)return;renderAnalysis(data);note('Analyse terminée. Votre inventaire est prêt.');}
-  finally{$('analysisProgress').classList.add('hidden');}
+  catch(e){note(e.message,true);throw e;}
+  finally{$('analysisProgress').classList.add('hidden');$('analyze').disabled=false;}
 }
 function renderAnalysis(data){
-  const inventory=$('inventory');inventory.replaceChildren();
-  const noteBox=el('div',undefined,'info-banner');noteBox.append(icon('info'),el('p',data.note||'Un volume détaché peut contenir des données importantes.'));inventory.append(noteBox);
-  for(const [title,action,rows,idField] of [['Conteneurs arrêtés','docker_containers',data.docker?.containers,'ID'],['Volumes détachés','docker_volumes',data.docker?.unattached_volumes,'Name']]){
-    const box=panel(title,action==='docker_volumes'?'Un volume détaché n’est pas nécessairement abandonné.':'Seuls les conteneurs arrêtés peuvent être sélectionnés.');
-    if(!Array.isArray(rows)){box.append(el('p',rows?.error||'Inventaire indisponible.','form-error'));inventory.append(box);continue;}
-    const eligible=action==='docker_containers'?rows.filter(r=>/^(Exited|Created|Dead)/.test(r.Status||r.State||'')):rows;
-    box.querySelector('.section-heading').append(badge(eligible.length+' éléments','neutral'));
-    if(!eligible.length){box.append(empty('Aucune ressource à sélectionner.','Les ressources actives sont conservées.'));inventory.append(box);continue;}
-    const choices=[],list=el('div',undefined,'resource-list'),count=el('span','Aucune sélection'),button=el('button','Vérifier la sélection','button danger-button');button.disabled=true;
-    const allRow=el('label',undefined,'resource-row'),allCheck=el('input');allCheck.type='checkbox';allCheck.setAttribute('aria-label','Tout sélectionner');
-    allRow.append(allCheck,el('span','Tout sélectionner','resource-info'));list.append(allRow);
-    const updateSelection=()=>{const n=choices.filter(c=>c.checked).length;allCheck.checked=n===choices.length;allCheck.indeterminate=n>0&&n<choices.length;count.textContent=n?n+' ressource'+(n>1?'s':'')+' sélectionnée'+(n>1?'s':''):'Aucune sélection';button.disabled=n===0;};
-    allCheck.onchange=()=>{choices.forEach(c=>c.checked=allCheck.checked);updateSelection();};
-    for(const item of eligible){const row=el('label',undefined,'resource-row'),check=el('input');check.type='checkbox';check.value=item[idField];check.setAttribute('aria-label','Sélectionner '+(item.Names||item[idField]));choices.push(check);
-      const info=el('span',undefined,'resource-info');info.append(el('strong',item.Names||item.Name||item.ID));if(item.ID)info.append(el('code',item.ID));
-      row.append(check,info,badge(item.Status||item.State||item.Driver||'local','neutral'));list.append(row);
-      check.onchange=updateSelection;
-    }
-    button.onclick=()=>busy(button,()=>getPlan(action,choices.filter(c=>c.checked).map(c=>c.value)));
-    const footer=el('div',undefined,'selection-footer');footer.append(count,button);box.append(list,footer);inventory.append(box);
+  const inventory=$('inventory');inventory.replaceChildren();$('analysisResults').classList.remove('hidden');$('analysisNote').textContent=data.note||'Les tailles Docker peuvent se recouper.';
+  const rows=[];
+  const containers=data.docker?.containers;
+  if(Array.isArray(containers))for(const item of containers.filter(r=>/^(Exited|Created|Dead)/.test(r.Status||r.State||'')))rows.push({kind:'docker_containers',title:(item.Names||item.ID||'Conteneur'),detail:(item.ID||'')+' · '+(item.Status||item.State||'arrêté'),bytes:item.size_bytes||0,targets:[item.ID],risk:true});
+  else inventory.append(el('p',containers?.error||'Inventaire des conteneurs indisponible.','form-error'));
+  const volumes=data.docker?.unattached_volumes;
+  if(Array.isArray(volumes))for(const item of volumes)rows.push({kind:'docker_volumes',title:item.Name||'Volume',detail:(item.Driver||'local')+' · détaché, contenu à vérifier',bytes:item.size_bytes||0,targets:[item.Name],risk:true});
+  else inventory.append(el('p',volumes?.error||'Inventaire des volumes indisponible.','form-error'));
+  for(const builder of data.builders||[])if(builder.builder)rows.push({kind:'docker_builder',title:'Cache · '+builder.builder,detail:builder.error||'Cache inutilisé depuis plus de 24 h',bytes:builder.reclaimable_unshared_bytes||0,targets:[builder.builder],risk:false,disabled:!!builder.error});
+  const dirs=Array.isArray(data.directories)?data.directories:[];
+  const scanRoots=new Set(['/tmp','/opt','/root','/var/lib','/var/log']);
+  const protectedDirs=new Map([['/opt/disk-monitor','Application en cours'],['/root/.ssh','Clés d’accès protégées'],['/var/lib/docker','Géré par Docker'],['/var/lib/containerd','Géré par containerd'],['/var/lib/systemd','Répertoire système protégé'],['/var/lib/dpkg','Base des paquets système'],['/var/lib/apt','Données APT système'],['/var/lib/ucf','Données système protégées'],['/var/log/journal','Géré par journald']]);
+  for(const dir of dirs.filter(r=>!r.error&&r.path&&!scanRoots.has(r.path))){const protection=protectedDirs.get(dir.path);rows.push({kind:'directory',title:dir.path,detail:protection|| (dir.partial?'Mesure partielle · revalidation requise':'Suppression définitive · confirmer le chemin'),bytes:dir.bytes||0,targets:[dir.path],risk:true,readonly:!!protection});}
+  rows.sort((a,b)=>b.bytes-a.bytes);$('analysisCount').textContent=rows.length+' éléments';
+  if(!rows.length)inventory.append(empty('Rien à nettoyer ici.','L’analyse n’a trouvé aucune ressource supprimable.'));
+  for(const item of rows){const row=el('article',undefined,'scan-row'),body=el('div',undefined,'scan-copy');body.append(el('strong',item.title),el('small',item.detail));const size=el('strong',bytes(item.bytes),'scan-size');row.append(icon(item.kind==='directory'?'folder':item.kind==='docker_volumes'?'box':'spark'),body,size);
+    if(item.readonly)row.append(badge('Protégé','neutral'));
+    else {const button=el('button','Ouvrir le terminal','button '+(item.risk?'danger-button':'secondary'));button.type='button';button.disabled=!!item.disabled;button.onclick=()=>busy(button,()=>getPlan(item.kind,item.targets));row.append(button);}
+    inventory.append(row);
   }
-  const directories=panel('Ce qui occupe votre disque','Tailles allouées · Le parcours reste sur le même système de fichiers.');
-  const rows=Array.isArray(data.directories)?data.directories:[],max=Math.max(1,...rows.map(r=>r.bytes||0));
-  for(const dir of rows){if(dir.error)continue;const row=el('div',undefined,'directory-row'),body=el('div');body.append(el('code',dir.path));if(dir.partial)body.append(el('small','Mesure partielle · taille minimale'));const track=el('div',undefined,'mini-track'),fill=el('span');fill.style.width=Math.max(1,(dir.bytes||0)/max*100)+'%';track.append(fill);body.append(track);row.append(icon('folder'),body,el('strong',bytes(dir.bytes)));directories.append(row);}
-  const errors=rows.filter(r=>r.error);if(errors.length){const warning=el('div',undefined,'info-banner warning');warning.append(icon('info'),el('p',errors.length+' zones n’ont pas pu être entièrement analysées. Les tailles correspondantes sont partielles.'));directories.append(warning,technical('Consulter les limites du scan',errors));}
-  if(!rows.length)directories.append(empty('Aucune mesure disponible.','Relancez l’analyse dans un instant.'));inventory.append(directories);
-  const builders=panel('Caches de construction','Les couches partagées ne doivent pas être additionnées aux autres tailles Docker.');
-  for(const b of data.builders||[]){const row=el('div',undefined,'builder-row'),copy=el('div');copy.append(el('strong',b.builder||'Builder inconnu'),el('p',b.error||((b.records?.length||0)+' enregistrements de cache')));row.append(copy,badge(b.error?'Indisponible':bytes(b.reclaimable_unshared_bytes||0)+' récupérables',b.error?'caution':'neutral'));builders.append(row);}
-  builders.append(technical('Inventaire Docker détaillé',{builders:data.builders,images:data.docker?.dangling_images,containers:data.docker?.containers}));inventory.append(builders);
+  const warning=el('div',undefined,'info-banner warning');warning.append(icon('info'),el('p','La suppression d’un dossier est définitive et son contenu ne peut pas être restauré. Les répertoires Docker, containerd, systemd, APT et journald, les clés SSH et l’application en cours sont protégés.'));inventory.append(warning);
 }
 
 async function loadSettings(){
@@ -217,7 +212,6 @@ async function init(){
   await Promise.allSettled([refresh(),loadActions().catch(e=>note(e.message,true)),loadSettings()]);
 }
 document.querySelectorAll('[data-view]').forEach(button=>button.onclick=()=>setView(button.dataset.view,true));
-document.querySelectorAll('[data-prepare]').forEach(button=>button.onclick=()=>busy(button,()=>getPlan(button.dataset.prepare)));
 window.addEventListener('hashchange',()=>{if(token)setView(location.hash.slice(1),true);});
 $('togglePassword').onclick=()=>{const visible=$('password').type==='password';$('password').type=visible?'text':'password';$('togglePassword').setAttribute('aria-label',visible?'Masquer le mot de passe':'Afficher le mot de passe');$('togglePassword').setAttribute('aria-pressed',String(visible));};
 $('loginForm').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const data=await api('/auth/login',{email:$('email').value.trim(),password:$('password').value});token=data.token;sessionStorage.setItem('disk-token',token);$('password').value='';$('password').type='password';$('togglePassword').setAttribute('aria-pressed','false');$('togglePassword').setAttribute('aria-label','Afficher le mot de passe');await init();},'loginError');};
@@ -230,7 +224,7 @@ $('confirm').onclick=async()=>{
   if($('confirm').disabled||!plan)return;
   await busy($('confirm'),async()=>{
     executionBusy=true;$('cancel').disabled=true;$('closePreview').disabled=true;$('confirmation').disabled=true;clearInterval(expiryTimer);
-    try{const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});analysisStale=true;$('preview').close();plan=null;const measured=Number(result.freed)||0,reported=Number(result.reported_freed)||0;const message=!result.ok?'Nettoyage partiel : consultez le compte rendu.':measured?'Espace libre augmenté de '+bytes(measured)+' (mesure avant/après).':reported?'Pas de hausse nette mesurée ; les commandes signalent '+bytes(reported)+' récupérés.':'Nettoyage exécuté, sans hausse nette d’espace mesurée.';note(message,!result.ok);setView('activity',true);await refresh();}
+    try{const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});const steps=result.details?.steps||[];const transcript=steps.map(s=>(s.ok?'✓ ':'✗ ')+(actionNames[s.step]||s.step)+'\n'+(s.output||s.error||'Terminé')).join('\n\n');$('terminalResult').textContent=(result.ok?'[OK] ':'[ERREUR] ')+(result.ok?'Commande terminée.':'Certaines étapes ont échoué.')+'\nEspace libéré : '+bytes(result.freed)+'\n\n'+(transcript||JSON.stringify(result.details||{},null,2));plan=null;$('confirm').disabled=true;$('confirmation').value='';$('confirmationHint').textContent='Commande exécutée';$('planExpiry').textContent='Consultez le résultat ci-dessus. L’historique est conservé dans Activité.';note(result.ok?'Commande terminée · '+bytes(result.freed)+' libérés.':'Commande partiellement exécutée. Consultez le terminal.',!result.ok);await refresh();if(!$('analysisResults').classList.contains('hidden'))await analyze();}
     finally{executionBusy=false;$('cancel').disabled=false;$('closePreview').disabled=false;$('confirmation').disabled=false;}
   },'planError');validateConfirmation();
 };
