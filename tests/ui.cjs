@@ -12,6 +12,7 @@ const actions=[
   {action:'safe',title:'Nettoyage prudent complet',risk:'safe',description:'Caches anciens, images sans tag et journaux archivés. Les volumes et conteneurs sont conservés.'},
   {action:'docker_builder',title:'Caches de tous les builders Docker',risk:'safe',description:'Cache inutilisé depuis 24 h. Les prochaines constructions pourront être plus lentes.'},
   {action:'docker_images',title:'Images Docker anciennes',risk:'safe',description:'Images sans tag de plus de 7 jours.'},
+  {action:'docker_system_prune',title:'Docker system prune',risk:'danger',description:'Supprime les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Ne supprime pas les volumes. Les conteneurs arrêtés perdent leur couche inscriptible.'},
   {action:'npm',title:'Cache npm ancien',risk:'safe',description:'Fichiers non consultés depuis 7 jours.'},
   {action:'pip',title:'Cache pip ancien',risk:'safe',description:'Fichiers non consultés depuis 7 jours.'},
   {action:'logs',title:'Journaux archivés',risk:'caution',description:'Conserve les 200 Mo les plus récents.'},
@@ -37,7 +38,7 @@ async function overflow(page,label){
   try {
     for(const width of [320,390,768,1440]){
       const context=await browser.newContext({viewport:{width,height:width===1440?1000:844},isMobile:width<700,deviceScaleFactor:1});
-      const page=await context.newPage(),errors=[];let failLogin=true,expire=false,executeCalls=0;
+      const page=await context.newPage(),errors=[];let failLogin=true,expire=false,executeCalls=0,analysisCalls=0;
       page.on('pageerror',e=>errors.push(e.message));
       await page.route('**/*',async route=>{
         const req=route.request(),url=new URL(req.url());
@@ -51,7 +52,7 @@ async function overflow(page,label){
         if(url.pathname==='/disks/history')return respond(history);
         if(url.pathname==='/admin/policy')return respond({enabled:false,threshold:80,interval_minutes:360});
         if(url.pathname==='/admin/cronicle/config')return respond({url:'https://cronicle.exemple.com',api_key_set:true});
-        if(url.pathname==='/disks/analysis')return respond(analysis);
+        if(url.pathname==='/disks/analysis'){analysisCalls++;return respond(analysis);}
         if(url.pathname==='/disks/cleanup/preview')return respond({id:'preview',action:body.action,targets:body.targets,expires:Math.floor(Date.now()/1000)+(expire?-1:600),confirmation:body.targets.length?'SUPPRIMER '+body.targets.join(','):'NETTOYER',details:body.targets.length?{resources:body.targets}:{builders:['default','ade-build'],estimate:{files:24,bytes:2*gb}}});
         if(url.pathname==='/disks/cleanup/execute'){executeCalls++;return respond({ok:true,freed:gb/2});}
         return respond({detail:'Unexpected route '+url.pathname},500);
@@ -68,15 +69,15 @@ async function overflow(page,label){
       await overflow(page,'overview '+width);await page.screenshot({path:path.join(output,'overview-'+width+'.png'),fullPage:true});
       const nav=width>=1000?'.desktop-nav':'.mobile-nav';
       await page.locator(nav+' [data-view=cleanup]').click();await overflow(page,'cleanup '+width);
-      assert.equal(await page.locator('#actions .action-card').count(),8);
+      assert.equal(await page.locator('#actions .action-card').count(),9);
       await page.locator('#actions .action-card').first().getByRole('button').click();await page.locator('dialog[open]').waitFor();
       assert.equal(await page.locator('#confirm').isDisabled(),true);await page.locator('#confirmation').fill('wrong');assert.equal(await page.locator('#confirm').isDisabled(),true);
       await page.locator('#confirmation').fill('NETTOYER');assert.equal(await page.locator('#confirm').isDisabled(),false);
       await overflow(page,'preview '+width);await page.screenshot({path:path.join(output,'preview-'+width+'.png'),fullPage:true});
       await page.locator('#cancel').click();assert.equal(executeCalls,0);
       await page.locator(nav+' [data-view=analysis]').click();await page.locator('#analyze').click();await page.locator('.resource-list').first().waitFor();
-      assert.equal(await page.locator('.resource-row input').count(),2,'active container excluded');
-      await page.locator('.resource-row input').last().check();await page.locator('#inventory .panel').nth(1).getByRole('button').click();
+      assert.equal(await page.locator('.resource-row input[aria-label^="Sélectionner "]').count(),2,'active container excluded');
+      await page.locator('.resource-row input[aria-label^="Sélectionner "]').last().check();await page.locator('#inventory .panel').nth(1).getByRole('button').click();
       await page.locator('dialog[open]').waitFor();
       assert.equal(await page.locator('dialog').getAttribute('class'),'dialog-danger');
       await page.locator('#confirmation').fill('NETTOYER');assert.equal(await page.locator('#confirm').isDisabled(),true);
@@ -85,6 +86,7 @@ async function overflow(page,label){
       await page.locator(nav+' [data-view=cleanup]').click();expire=true;
       await page.locator('#actions .action-card').first().getByRole('button').click();await page.locator('dialog[open]').waitFor();await page.locator('#confirmation').fill('NETTOYER');assert.equal(await page.locator('#confirm').isDisabled(),true);await page.locator('#cancel').click();expire=false;
       await page.locator('#actions .action-card').first().getByRole('button').click();await page.locator('#confirmation').fill('NETTOYER');await page.locator('#confirm').click();await page.locator('#view-activity:not(.hidden)').waitFor();assert.equal(executeCalls,1);await overflow(page,'activity '+width);
+      const analysisRefresh=page.waitForResponse(r=>r.url().endsWith('/disks/analysis'));await page.locator(nav+' [data-view=analysis]').click();await analysisRefresh;assert.equal(analysisCalls,2,'analysis refreshes after cleanup');
       await page.locator('.topbar [data-view=settings]').click();await overflow(page,'settings '+width);await page.screenshot({path:path.join(output,'settings-'+width+'.png'),fullPage:true});
       await page.locator(width>=1000?'#logout':'#mobileLogout').click();await page.locator('#auth:not(.hidden)').waitFor();assert.equal(await page.evaluate(()=>sessionStorage.getItem('disk-token')),null);
       assert.deepEqual(errors,[]);console.log('PASS '+width+'px: login, navigation, overflow, analysis selection, confirmations, expiry, execution, settings, logout');

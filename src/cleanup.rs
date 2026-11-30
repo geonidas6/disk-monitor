@@ -17,6 +17,7 @@ pub fn catalog() -> Value {
         {"action":"safe","title":"Nettoyage prudent complet","risk":"safe","description":"Caches de build inutilisés depuis 24 h, images dangling de plus de 7 jours, caches npm/pip anciens et journaux archivés au-delà de 200 Mo."},
         {"action":"docker_builder","title":"Caches de tous les builders Docker","risk":"safe","description":"Builders locaux seulement. Cache inutilisé depuis 24 h ; prochaines constructions plus lentes."},
         {"action":"docker_images","title":"Images dangling anciennes","risk":"safe","description":"Images sans tag de plus de 7 jours. Docker protège celles utilisées par un conteneur."},
+        {"action":"docker_system_prune","title":"Docker system prune","risk":"danger","description":"Supprime les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Ne supprime pas les volumes. Les conteneurs arrêtés perdent leur couche inscriptible."},
         {"action":"npm","title":"Cache npm ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
         {"action":"pip","title":"Cache pip ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
         {"action":"logs","title":"Journaux archivés","risk":"caution","description":"Vacuum natif systemd, conserve 200 Mo. Les anciennes traces supprimées ne sont pas récupérables."},
@@ -49,7 +50,12 @@ pub struct Plan {
 pub async fn preview(app: &App, req: Request) -> Result<Plan> {
     let mut details = json!({"policy":"Les ressources sont revérifiées à l’exécution. Estimation ≠ gain garanti."});
     let mut targets = req.targets;
-    if !safe(&req.action) {
+    if req.action == "docker_system_prune" {
+        if !targets.is_empty() {
+            return Err("Cette action ne prend pas de cibles".into());
+        }
+        details["policy"] = json!("Purge Docker native : les ressources correspondant aux règles Docker au moment de l’exécution seront supprimées.");
+    } else if !safe(&req.action) {
         if !matches!(req.action.as_str(), "docker_containers" | "docker_volumes") {
             return Err("Action non prise en charge".into());
         }
@@ -82,7 +88,9 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let confirmation = if safe(&req.action) {
+    let confirmation = if req.action == "docker_system_prune" {
+        "PURGER DOCKER".to_owned()
+    } else if safe(&req.action) {
         "NETTOYER".to_owned()
     } else {
         format!("SUPPRIMER {}", targets.join(","))
@@ -187,7 +195,7 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
         id
     };
     let mut steps = Vec::new();
-    if !safe(&plan.action) {
+    if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes") {
         for target in &plan.targets {
             let result = match inspect(&plan.action, target).await {
                 Ok(current) => {
@@ -255,6 +263,9 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                         )
                         .await
                     }
+                    "docker_system_prune" => {
+                        system::run("docker", &["system", "prune", "--force"], 300).await
+                    }
                     "logs" => {
                         system::run(
                             "journalctl",
@@ -278,14 +289,15 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
         }
     }
     let after = system::disk(&app.root);
-    let freed = after
+    let after_free = after
         .as_ref()
         .ok()
         .and_then(|v| v["free"].as_u64())
-        .unwrap_or(0)
-        .saturating_sub(before["free"].as_u64().unwrap_or(0));
+        .unwrap_or(0);
+    let freed = after_free.saturating_sub(before["free"].as_u64().unwrap_or(0));
+    let reported_freed = reported_reclaimed(&steps);
     let ok = after.is_ok() && steps.iter().all(|v| v["ok"] == true);
-    let details = json!({"actor":actor,"steps":steps,"measurement":"Différence réelle de l’espace disponible ; les écritures concurrentes peuvent influencer ce chiffre.","after":after.ok()});
+    let details = json!({"actor":actor,"steps":steps,"measurement":"Hausse nette de l’espace disponible mesurée avant/après. Les commandes peuvent aussi rapporter de l’espace récupéré ; les écritures concurrentes peuvent masquer une hausse nette.","reported_freed_bytes":reported_freed,"after":after.ok()});
     app.db()?
         .execute(
             "UPDATE cleanup_history SET status=?1,space_freed_bytes=?2,details=?3 WHERE id=?4",
@@ -297,7 +309,35 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
             ],
         )
         .map_err(|e| e.to_string())?;
-    Ok(json!({"ok":ok,"action":plan.action,"freed":freed,"details":details}))
+    Ok(json!({"ok":ok,"action":plan.action,"freed":freed,"reported_freed":reported_freed,"details":details}))
+}
+fn reported_reclaimed(steps: &[Value]) -> u64 {
+    steps
+        .iter()
+        .filter_map(|step| step["output"].as_str())
+        .map(|output| {
+            if let Ok(value) = serde_json::from_str::<Value>(output) {
+                if let Some(bytes) = value["bytes"].as_u64() {
+                    return bytes;
+                }
+            }
+            output
+                .lines()
+                .filter_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("reclaimed") || lower.contains("total:") {
+                        line.split_whitespace().last()
+                    } else {
+                        lower
+                            .find("freed")
+                            .and_then(|i| line.get(i + "freed".len()..))
+                            .and_then(|tail| tail.split_whitespace().next())
+                    }
+                })
+                .map(system::size)
+                .sum()
+        })
+        .sum()
 }
 fn step(name: &str, result: Result<String>) -> Value {
     match result {

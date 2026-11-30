@@ -7,10 +7,11 @@ const views = {
   activity: ['Activité', 'CHAQUE ACTION LAISSE UNE TRACE', 'Retrouvez les résultats et les détails de vos nettoyages.'],
   settings: ['Paramètres', 'À VOTRE RYTHME', 'Configurez la surveillance et la planification du serveur.']
 };
-const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_images: 'Images Docker anciennes', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneurs arrêtés', docker_volumes: 'Volumes détachés', cronicle_redeploy: 'Synchronisation Cronicle' };
+const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneurs arrêtés', docker_volumes: 'Volumes détachés', cronicle_redeploy: 'Synchronisation Cronicle' };
 const statuses = {ok:'Terminé',partial:'Partiel',error:'Échec',running:'En cours',interrupted:'Interrompu'};
 let token = sessionStorage.getItem('disk-token') || '', plan = null, currentView = 'overview';
 let historyRows = [], actionCatalog = [], refreshing = false, expiryTimer = null, toastTimer = null, executionBusy = false;
+let analysisStale = false;
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -71,13 +72,14 @@ function setView(name,focus=false) {
   $('pageEyebrow').textContent=views[name][1];$('pageDescription').textContent=views[name][2];
   if(location.hash!=='#'+name) window.history.replaceState(null,'','#'+name);
   if(focus){window.scrollTo(0,0);$('pageTitle').focus({preventScroll:true});}
+  if(name==='analysis'&&analysisStale&&token){analysisStale=false;analyze().catch(e=>{analysisStale=true;note(e.message,true);});}
 }
 function show(logged) {
   $('auth').classList.toggle('hidden',logged);$('app').classList.toggle('hidden',!logged);
   document.querySelector('.skip-link').href=logged?'#pageTitle':'#email';
 }
 function logout(announce=true) {
-  token='';sessionStorage.removeItem('disk-token');plan=null;clearInterval(expiryTimer);
+  token='';sessionStorage.removeItem('disk-token');plan=null;analysisStale=false;clearInterval(expiryTimer);
   if($('preview').open)$('preview').close();
   show(false);$('accountEmail').textContent='';$('inventory').replaceChildren(empty('Une nouvelle analyse vous attend.','Connectez-vous et lancez une analyse pour explorer le stockage.'));
   $('history').replaceChildren();$('recentHistory').replaceChildren();$('metrics').replaceChildren();
@@ -142,23 +144,24 @@ async function loadActions(){
     const top=el('div',undefined,'action-top'),symbol=el('span',undefined,'soft-icon');symbol.append(icon(action.risk==='danger'?'box':action.action==='logs'?'file':'spark'));
     top.append(symbol,badge(action.risk==='danger'?'Données sensibles':action.risk==='caution'?'À vérifier':action.action==='safe'?'Recommandé':'Caches uniquement',action.risk==='danger'?'danger':action.risk==='caution'?'caution':''));
     card.append(top,el('h3',action.title),el('p',action.description));
-    const b=el('button',action.risk==='danger'?'Choisir les ressources':'Voir l’aperçu','button '+(action.action==='safe'?'primary':'secondary'));b.type='button';
-    b.onclick=()=>action.risk==='danger'?setView('analysis',true):busy(b,()=>getPlan(action.action));card.append(b);return card;
+    const selection=['docker_containers','docker_volumes'].includes(action.action);
+    const b=el('button',selection?'Choisir les ressources':'Voir l’aperçu','button '+(action.action==='safe'?'primary':'secondary'));b.type='button';
+    b.onclick=()=>selection?setView('analysis',true):busy(b,()=>getPlan(action.action));card.append(b);return card;
   }));
 }
 async function getPlan(action,targets=[]) {
   const preview=await api('/disks/cleanup/preview',{action,targets});
-  if(!token)return;plan=preview;const sensitive=['docker_containers','docker_volumes'].includes(plan.action);
+  if(!token)return;plan=preview;const sensitive=['docker_containers','docker_volumes','docker_system_prune'].includes(plan.action);
   $('preview').classList.toggle('dialog-danger',sensitive);$('planTitle').textContent=actionNames[plan.action]||'Aperçu du nettoyage';
   $('planDescription').textContent=actionCatalog.find(a=>a.action===plan.action)?.description||'Vérifiez les ressources et confirmez votre choix.';
-  const summary=$('planSummary');summary.replaceChildren(el('p',sensitive?'Ces ressources seront supprimées définitivement. Vérifiez chaque cible avant de poursuivre.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
-  if(sensitive){const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
-  else summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
+  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune'?'Docker supprimera les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Les volumes seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
+  if(['docker_containers','docker_volumes'].includes(plan.action)){summary.prepend(el('p','Ces ressources seront supprimées définitivement. Vérifiez chaque cible avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
+  else if(plan.action!=='docker_system_prune')summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
   if(plan.details?.estimate)summary.append(el('p',plan.details.estimate.files+' fichiers admissibles · '+bytes(plan.details.estimate.bytes)+' estimés.'));
   if(plan.details?.builders)summary.append(el('p','Builders analysés : '+plan.details.builders.join(', ')));
   summary.append(el('p','Le gain réel dépend des données admissibles au moment de l’exécution.'));
   $('planDetails').textContent=JSON.stringify(plan,null,2);$('confirmText').textContent='Pour confirmer, recopiez ce texte :';
-  $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent=sensitive?'Supprimer la sélection':'Confirmer le nettoyage';$('confirm').disabled=true;
+  $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent=sensitive?'Confirmer la purge':'Confirmer le nettoyage';$('confirm').disabled=true;
   $('preview').querySelector('details').open=false;inlineError('planError','');
   clearInterval(expiryTimer);updateExpiry();expiryTimer=setInterval(updateExpiry,1000);$('preview').showModal();
 }
@@ -181,10 +184,14 @@ function renderAnalysis(data){
     box.querySelector('.section-heading').append(badge(eligible.length+' éléments','neutral'));
     if(!eligible.length){box.append(empty('Aucune ressource à sélectionner.','Les ressources actives sont conservées.'));inventory.append(box);continue;}
     const choices=[],list=el('div',undefined,'resource-list'),count=el('span','Aucune sélection'),button=el('button','Vérifier la sélection','button danger-button');button.disabled=true;
+    const allRow=el('label',undefined,'resource-row'),allCheck=el('input');allCheck.type='checkbox';allCheck.setAttribute('aria-label','Tout sélectionner');
+    allRow.append(allCheck,el('span','Tout sélectionner','resource-info'));list.append(allRow);
+    const updateSelection=()=>{const n=choices.filter(c=>c.checked).length;allCheck.checked=n===choices.length;allCheck.indeterminate=n>0&&n<choices.length;count.textContent=n?n+' ressource'+(n>1?'s':'')+' sélectionnée'+(n>1?'s':''):'Aucune sélection';button.disabled=n===0;};
+    allCheck.onchange=()=>{choices.forEach(c=>c.checked=allCheck.checked);updateSelection();};
     for(const item of eligible){const row=el('label',undefined,'resource-row'),check=el('input');check.type='checkbox';check.value=item[idField];check.setAttribute('aria-label','Sélectionner '+(item.Names||item[idField]));choices.push(check);
       const info=el('span',undefined,'resource-info');info.append(el('strong',item.Names||item.Name||item.ID));if(item.ID)info.append(el('code',item.ID));
       row.append(check,info,badge(item.Status||item.State||item.Driver||'local','neutral'));list.append(row);
-      check.onchange=()=>{const n=choices.filter(c=>c.checked).length;count.textContent=n?n+' ressource'+(n>1?'s':'')+' sélectionnée'+(n>1?'s':''):'Aucune sélection';button.disabled=n===0;};
+      check.onchange=updateSelection;
     }
     button.onclick=()=>busy(button,()=>getPlan(action,choices.filter(c=>c.checked).map(c=>c.value)));
     const footer=el('div',undefined,'selection-footer');footer.append(count,button);box.append(list,footer);inventory.append(box);
@@ -223,7 +230,7 @@ $('confirm').onclick=async()=>{
   if($('confirm').disabled||!plan)return;
   await busy($('confirm'),async()=>{
     executionBusy=true;$('cancel').disabled=true;$('closePreview').disabled=true;$('confirmation').disabled=true;clearInterval(expiryTimer);
-    try{const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});$('preview').close();plan=null;note((result.ok?'Nettoyage terminé':'Nettoyage partiel : consultez le compte rendu')+' · '+bytes(result.freed)+' libérés.',!result.ok);setView('activity',true);await refresh();}
+    try{const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});analysisStale=true;$('preview').close();plan=null;const measured=Number(result.freed)||0,reported=Number(result.reported_freed)||0;const message=!result.ok?'Nettoyage partiel : consultez le compte rendu.':measured?'Espace libre augmenté de '+bytes(measured)+' (mesure avant/après).':reported?'Pas de hausse nette mesurée ; les commandes signalent '+bytes(reported)+' récupérés.':'Nettoyage exécuté, sans hausse nette d’espace mesurée.';note(message,!result.ok);setView('activity',true);await refresh();}
     finally{executionBusy=false;$('cancel').disabled=false;$('closePreview').disabled=false;$('confirmation').disabled=false;}
   },'planError');validateConfirmation();
 };

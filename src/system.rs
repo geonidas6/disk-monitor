@@ -89,10 +89,10 @@ pub fn size(s: &str) -> u64 {
     let (n, u) = token.split_at(split);
     let factor: f64 = match u.to_ascii_uppercase().as_str() {
         "B" | "" => 1.0,
-        "KB" => 1e3,
-        "MB" => 1e6,
-        "GB" => 1e9,
-        "TB" => 1e12,
+        "K" | "KB" => 1e3,
+        "M" | "MB" => 1e6,
+        "G" | "GB" => 1e9,
+        "T" | "TB" => 1e12,
         "KIB" => 1024.0,
         "MIB" => 1048576.0,
         "GIB" => 1073741824.0,

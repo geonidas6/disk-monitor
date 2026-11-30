@@ -38,6 +38,10 @@ services:
       - /tmp:size=64m,mode=1777
     cap_drop:
       - ALL
+    # journalctl vacuum must remove archived files from root-owned 2755
+    # journal directories. The writable bind mount still limits its filesystem reach.
+    cap_add:
+      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 6m

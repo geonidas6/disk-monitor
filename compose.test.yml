@@ -21,4 +21,5 @@ services:
       - /cleanup/journal
     read_only: true
     cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
     security_opt: ["no-new-privileges:true"]

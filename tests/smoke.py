@@ -68,16 +68,35 @@ if __name__ == "__main__":
         docker("stop", "-t", "1", cid)
         plan = api("/disks/cleanup/preview", {"action": "docker_containers", "targets": [cid]})
         assert execute(plan)["ok"]
+        assert subprocess.run(["docker", "inspect", cid], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL).returncode != 0, "Container still exists after cleanup"
         execute(plan, status=400)
         assert docker("volume", "inspect", "--format", "{{.Name}}", volume) == volume
         plan = api("/disks/cleanup/preview", {"action": "docker_volumes", "targets": [volume]})
         api("/disks/cleanup/execute", {"plan_id": plan["id"], "confirmation": "wrong"}, status=400)
         assert execute(plan)["ok"]
-        plan = api("/disks/cleanup/preview", {"action": "npm"})
-        assert execute(plan)["ok"]
+        assert subprocess.run(["docker", "volume", "inspect", volume], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL).returncode != 0, "Volume still exists after cleanup"
+        # Put deliberately old files in the isolated tmpfs cache mounts and
+        # verify the API removes the files, not merely that it returns success.
+        for cache in ("npm", "pip"):
+            fixture = "/cleanup/{}/disk-monitor-smoke-{}".format(cache, suffix)
+            subprocess.run(["docker", "exec", "disk-monitor-rust-test", "sh", "-c",
+                "printf fixture > \"$1\" && touch -a -m -d '10 days ago' \"$1\"", "sh", fixture], check=True)
+            plan = api("/disks/cleanup/preview", {"action": cache})
+            result = execute(plan)
+            assert result["ok"], result
+            subprocess.run(["docker", "exec", "disk-monitor-rust-test", "test", "!", "-e", fixture], check=True)
+        # Match the ownership/mode of a host journal directory. The dedicated
+        # capability lets journalctl delete archived entries there.
+        subprocess.run(["docker", "exec", "disk-monitor-rust-test", "chmod", "2755", "/cleanup/journal"], check=True)
+        plan = api("/disks/cleanup/preview", {"action": "logs"})
+        result = execute(plan)
+        assert result["ok"], result
         history = api("/disks/history")
         assert any(row["status"] == "partial" for row in history)
         assert any(row["action"] == "npm" and row["status"] == "ok" for row in history)
+        assert any(row["action"] == "logs" and row["status"] == "ok" for row in history)
         print("PASS: authentication, policies, active-resource protection, confirmations, single-use plans, Docker deletions, cache cleanup, audit")
     finally:
         subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
