@@ -5,7 +5,7 @@ const views = {
   activity: ['Activité', 'CHAQUE ACTION LAISSE UNE TRACE', 'Retrouvez les résultats et les détails de vos nettoyages.'],
   settings: ['Paramètres', 'À VOTRE RYTHME', 'Configurez la surveillance et la planification du serveur.']
 };
-const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', docker_system_prune_all: 'Docker system prune --all', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneur arrêté', docker_volumes: 'Volume détaché', directory: 'Dossier lourd', cronicle_redeploy: 'Synchronisation Cronicle' };
+const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_builder_prune_all: 'Purger tout le cache de build Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', docker_system_prune_all: 'Docker system prune --all', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneur arrêté', docker_volumes: 'Volume détaché', directory: 'Dossier lourd', cronicle_redeploy: 'Synchronisation Cronicle' };
 const statuses = {ok:'Terminé',partial:'Partiel',error:'Échec',running:'En cours',interrupted:'Interrompu'};
 let token = sessionStorage.getItem('disk-token') || '', plan = null, currentView = 'overview';
 let historyRows = [], actionCatalog = [], refreshing = false, expiryTimer = null, toastTimer = null, executionBusy = false;
@@ -135,7 +135,7 @@ function renderHistory() {
 
 async function loadActions(){
   actionCatalog=await api('/disks/actions');
-  const quick=['docker_images','docker_system_prune','docker_system_prune_all','npm','pip','logs'];
+  const quick=['docker_images','docker_system_prune','docker_system_prune_all','docker_builder_prune_all','npm','pip','logs'];
   $('actions').replaceChildren(...actionCatalog.filter(action=>quick.includes(action.action)).map(action=>{
     const b=el('button',undefined,'quick-action '+(action.risk==='danger'?'quick-action-danger':''));b.type='button';
     b.append(el('strong',action.title),el('small',action.description));b.onclick=()=>busy(b,()=>getPlan(action.action));return b;
@@ -147,16 +147,16 @@ function commandFor(action,targets=[]){
   if(action==='docker_volumes')return 'docker volume rm '+target;
   if(action==='directory'){const path='/host'+target;return 'rm -rf -- '+"'"+path.replaceAll("'","'\\''")+"'";}
   if(action==='docker_builder')return 'docker buildx prune --builder '+(target||'<tous les builders locaux>')+' --all --force --filter until=24h';
-  return ({safe:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_prune:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_images:'docker image prune --force --filter until=168h',docker_system_prune:'docker system prune --force',docker_system_prune_all:'docker system prune --all --force',npm:'nettoyage contrôlé du cache npm',pip:'nettoyage contrôlé du cache pip',logs:'journalctl --vacuum-size=200M'})[action]||action;
+  return ({safe:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_prune:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_images:'docker image prune --force --filter until=168h',docker_system_prune:'docker system prune --force',docker_system_prune_all:'docker system prune --all --force',docker_builder_prune_all:'docker builder prune --all --force',npm:'nettoyage contrôlé du cache npm',pip:'nettoyage contrôlé du cache pip',logs:'journalctl --vacuum-size=200M'})[action]||action;
 }
 async function getPlan(action,targets=[]) {
   const preview=await api('/disks/cleanup/preview',{action,targets});
-  if(!token)return;plan=preview;const sensitive=['directory','docker_containers','docker_volumes','docker_system_prune','docker_system_prune_all'].includes(plan.action);
+  if(!token)return;plan=preview;const sensitive=['directory','docker_containers','docker_volumes','docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action);
   $('preview').classList.toggle('dialog-danger',sensitive);$('planTitle').textContent=actionNames[plan.action]||'Aperçu du nettoyage';
   $('planDescription').textContent=plan.action==='directory'?'Suppression récursive définitive du dossier mesuré sur l’hôte. Vérifiez le chemin exact.':actionCatalog.find(a=>a.action===plan.action)?.description||'Vérifiez les ressources et confirmez votre choix.';
-  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune_all'?'Docker supprimera les ressources inutilisées et toutes les images non utilisées. Les volumes seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
+  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune_all'?'Docker supprimera les ressources inutilisées et toutes les images non utilisées. Les volumes seront conservés.':plan.action==='docker_builder_prune_all'?'Docker supprimera tout le cache de build inutilisé du builder par défaut. Les images, conteneurs, volumes et fichiers du projet seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
   if(['directory','docker_containers','docker_volumes'].includes(plan.action)){summary.prepend(el('p','Cette cible sera supprimée définitivement. Vérifiez le chemin ou la ressource avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
-  else if(!['docker_system_prune','docker_system_prune_all'].includes(plan.action))summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
+  else if(!['docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action))summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
   if(plan.details?.estimate)summary.append(el('p',plan.details.estimate.files+' fichiers admissibles · '+bytes(plan.details.estimate.bytes)+' estimés.'));
   if(plan.details?.builders)summary.append(el('p','Builders analysés : '+plan.details.builders.join(', ')));
   summary.append(el('p','Le gain réel dépend des données admissibles au moment de l’exécution.'));

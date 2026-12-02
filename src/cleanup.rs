@@ -16,6 +16,7 @@ pub fn catalog() -> Value {
     json!([
         {"action":"safe","title":"Nettoyage prudent complet","risk":"safe","description":"Caches de build inutilisés depuis 24 h, images dangling de plus de 7 jours, caches npm/pip anciens et journaux archivés au-delà de 200 Mo."},
         {"action":"docker_builder","title":"Caches de tous les builders Docker","risk":"safe","description":"Builders locaux seulement. Cache inutilisé depuis 24 h ; prochaines constructions plus lentes."},
+        {"action":"docker_builder_prune_all","title":"Purger tout le cache de build Docker","risk":"danger","description":"Supprime tout le cache de build inutilisé du builder Docker par défaut, sans toucher aux images, conteneurs, volumes ni fichiers du projet. Les prochaines constructions peuvent être plus lentes."},
         {"action":"docker_images","title":"Images dangling anciennes","risk":"safe","description":"Images sans tag de plus de 7 jours. Docker protège celles utilisées par un conteneur."},
         {"action":"docker_system_prune","title":"Docker system prune","risk":"danger","description":"Supprime les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build. Ne supprime pas les volumes. Les conteneurs arrêtés perdent leur couche inscriptible."},
         {"action":"docker_system_prune_all","title":"Docker system prune --all","risk":"danger","description":"Comme system prune, et supprime aussi toutes les images non utilisées par un conteneur. Les volumes sont conservés ; les images devront être retéléchargées."},
@@ -51,14 +52,14 @@ pub struct Plan {
 pub async fn preview(app: &App, req: Request) -> Result<Plan> {
     let mut details = json!({"policy":"Les ressources sont revérifiées à l’exécution. Estimation ≠ gain garanti."});
     let mut targets = req.targets;
-    if matches!(req.action.as_str(), "docker_system_prune" | "docker_system_prune_all") {
+    if matches!(req.action.as_str(), "docker_system_prune" | "docker_system_prune_all" | "docker_builder_prune_all") {
         if !targets.is_empty() {
             return Err("Cette action ne prend pas de cibles".into());
         }
-        details["policy"] = json!(if req.action == "docker_system_prune_all" {
-            "Purge Docker native avec --all : supprime aussi les images non utilisées par un conteneur ; conserve les volumes."
-        } else {
-            "Purge Docker native : supprime les conteneurs arrêtés, réseaux et images dangling, ainsi que les caches de build ; conserve les volumes."
+        details["policy"] = json!(match req.action.as_str() {
+            "docker_system_prune_all" => "Purge Docker native avec --all : supprime aussi les images non utilisées par un conteneur ; conserve les volumes.",
+            "docker_builder_prune_all" => "Supprime tout le cache de build inutilisé du builder Docker par défaut. Les images, conteneurs, volumes et fichiers du projet sont conservés.",
+            _ => "Purge Docker native : supprime les conteneurs arrêtés, réseaux et images dangling, ainsi que les caches de build ; conserve les volumes.",
         });
     } else if req.action == "directory" {
         if targets.len() != 1 {
@@ -113,6 +114,8 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         "PURGER DOCKER ET IMAGES".to_owned()
     } else if req.action == "docker_system_prune" {
         "PURGER DOCKER".to_owned()
+    } else if req.action == "docker_builder_prune_all" {
+        "PURGER LE CACHE DE BUILD".to_owned()
     } else if safe(&req.action) {
         "NETTOYER".to_owned()
     } else {
@@ -338,6 +341,9 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                     }
                     "docker_system_prune_all" => {
                         system::run("docker", &["system", "prune", "--all", "--force"], 300).await
+                    }
+                    "docker_builder_prune_all" => {
+                        system::run("docker", &["builder", "prune", "--all", "--force"], 300).await
                     }
                     "logs" => {
                         system::run(

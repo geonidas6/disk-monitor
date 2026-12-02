@@ -22,6 +22,7 @@ La migration crée `/data/disk_monitor.pre-rust-v2.db` via l’API de sauvegarde
 - `docker_builder`, `docker_images`, `npm`, `pip`, `logs` : actions individuelles de cette politique.
 - `docker_system_prune` : commande Docker native `docker system prune --force`, sur demande explicite. Supprime les conteneurs arrêtés, réseaux inutilisés, images dangling et caches de build ; ne supprime pas les volumes. Les conteneurs arrêtés perdent leur couche inscriptible.
 - `docker_system_prune_all` : ajoute la suppression de toutes les images non utilisées par un conteneur. Les volumes restent conservés ; les images pourront être retéléchargées.
+- `docker_builder_prune_all` : exécute `docker builder prune --all --force` pour supprimer tout le cache de build inutilisé du builder par défaut. Les images, conteneurs, volumes et fichiers du projet restent intacts ; les prochaines constructions peuvent être plus lentes.
 - `docker_containers` : uniquement identifiants complets de conteneurs arrêtés sélectionnés. Revalidation, suppression sans force et sans suppression des volumes. La couche inscriptible est perdue.
 - `docker_volumes` : uniquement noms sélectionnés de volumes locaux détachés sans options de stockage externes. Aperçu des labels et date de création ; revalidation avant suppression native Docker sans force. Cette action détruit les données. Un volume détaché n’est pas une preuve d’abandon du projet.
 
