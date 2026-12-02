@@ -224,7 +224,17 @@ $('confirm').onclick=async()=>{
   if($('confirm').disabled||!plan)return;
   await busy($('confirm'),async()=>{
     executionBusy=true;$('cancel').disabled=true;$('closePreview').disabled=true;$('confirmation').disabled=true;clearInterval(expiryTimer);
-    try{const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});const steps=result.details?.steps||[];const transcript=steps.map(s=>(s.ok?'✓ ':'✗ ')+(actionNames[s.step]||s.step)+'\n'+(s.output||s.error||'Terminé')).join('\n\n');$('terminalResult').textContent=(result.ok?'[OK] ':'[ERREUR] ')+(result.ok?'Commande terminée.':'Certaines étapes ont échoué.')+'\nEspace libéré : '+bytes(result.freed)+'\n\n'+(transcript||JSON.stringify(result.details||{},null,2));plan=null;$('confirm').disabled=true;$('confirmation').value='';$('confirmationHint').textContent='Commande exécutée';$('planExpiry').textContent='Consultez le résultat ci-dessus. L’historique est conservé dans Activité.';note(result.ok?'Commande terminée · '+bytes(result.freed)+' libérés.':'Commande partiellement exécutée. Consultez le terminal.',!result.ok);await refresh();if(!$('analysisResults').classList.contains('hidden'))await analyze();}
+    try{
+      const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});
+      const steps=result.details?.steps||[];
+      const transcript=steps.map(s=>(s.ok?'✓ ':'✗ ')+(actionNames[s.step]||s.step)+'\n'+(s.output||s.error||'Terminé')).join('\n\n');
+      const refreshInventory=!$('analysisResults').classList.contains('hidden');
+      $('terminalResult').textContent=(result.ok?'[OK] ':'[ERREUR] ')+(result.ok?'Commande terminée.':'Certaines étapes ont échoué.')+'\nEspace libéré : '+bytes(result.freed)+'\n\n'+(transcript||JSON.stringify(result.details||{},null,2));
+      plan=null;$('confirm').disabled=true;$('confirmation').value='';$('confirmationHint').textContent='Commande exécutée';$('planExpiry').textContent='Consultez le résultat ci-dessus. L’historique est conservé dans Activité.';
+      note(result.ok?'Commande terminée · '+bytes(result.freed)+' libérés.':'Commande partiellement exécutée. Consultez le terminal.',!result.ok);
+      refresh().catch(e=>note(e.message,true));
+      if(refreshInventory)window.setTimeout(()=>analyze().catch(()=>{}),0);
+    }
     finally{executionBusy=false;$('cancel').disabled=false;$('closePreview').disabled=false;$('confirmation').disabled=false;}
   },'planError');validateConfirmation();
 };
