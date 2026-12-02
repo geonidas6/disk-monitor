@@ -12,7 +12,13 @@ Tests de navigateur : `NODE_PATH=/chemin/vers/node_modules node tests/ui.cjs`, a
 
 ## Installation
 
-`docker compose up -d --build` depuis ce répertoire. Le build exécute les tests et utilise Cargo.lock. Réseau externe `proxy_net` requis. Les bind mounts dans compose correspondent à ce VPS ; adapter les chemins sur un autre serveur. Pour une installation vierge, définir ADMIN_EMAIL et ADMIN_PASSWORD (12 caractères minimum) dans .env. Les comptes existants sont conservés, aucun compte par défaut n’est créé. JWT_SECRET et INTERNAL_TOKEN doivent être aléatoires, 32 caractères minimum ; sinon des secrets sont générés et persistés en base. Ne jamais publier .env ou les sauvegardes SQLite.
+Depuis ce répertoire, reconstruire et démarrer le service avec :
+
+```bash
+/bin/bash -lc 'env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker --host=unix:///var/run/docker.sock compose up -d --build'
+```
+
+Le build exécute les tests et utilise Cargo.lock. Réseau externe `proxy_net` requis. Les bind mounts dans compose correspondent à ce VPS ; adapter les chemins sur un autre serveur. Pour une installation vierge, définir ADMIN_EMAIL et ADMIN_PASSWORD (12 caractères minimum) dans .env. Les comptes existants sont conservés, aucun compte par défaut n’est créé. JWT_SECRET et INTERNAL_TOKEN doivent être aléatoires, 32 caractères minimum ; sinon des secrets sont générés et persistés en base. Ne jamais publier .env ou les sauvegardes SQLite.
 
 La migration crée `/data/disk_monitor.pre-rust-v2.db` via l’API de sauvegarde SQLite avant modification. Les anciennes tables et l’historique restent présents. Les anciennes routes de nettoyage manuelles exigent désormais un aperçu.
 
