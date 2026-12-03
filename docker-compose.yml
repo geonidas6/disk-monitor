@@ -26,7 +26,7 @@ services:
       - /root:/host/root:rw
       - /var/lib:/host/var/lib:rw
       - /var/log:/host/var/log:rw
-      - /var/backups/ade:/cleanup/ade-backups:rw
+      - /var/backups:/cleanup/system-backups:rw
       - /backups:/cleanup/ade-archives:rw
       - /root/.npm/_cacache:/cleanup/npm:rw
       - /root/.cache/pip:/cleanup/pip:rw
