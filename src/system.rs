@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::{
     ffi::CString,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 use tokio::{io::AsyncReadExt, process::Command, task::JoinSet};
@@ -110,6 +111,90 @@ pub fn lines_json(s: &str) -> Result<Vec<Value>> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).map_err(|e| e.to_string()))
         .collect()
+}
+
+fn backup_location(root: &str, target: &str) -> Result<(PathBuf, PathBuf, &'static str, &'static str)> {
+    let parts: Vec<&str> = target.split('/').collect();
+    match parts.as_slice() {
+        ["", "var", "backups", "ade", group, "dossiers.tar.zst"]
+            if group.strip_prefix("anciens-dossiers-").is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) =>
+        {
+            Ok((PathBuf::from("/cleanup/ade-backups"), PathBuf::from(*group).join("dossiers.tar.zst"), "ADE", "Archive des anciens dossiers"))
+        }
+        ["", "backups", name]
+            if name.strip_prefix("ade-backup-").and_then(|s| s.strip_suffix(".tar.gz")).is_some_and(|stamp| stamp.len() == 15 && stamp.chars().enumerate().all(|(i, c)| if i == 8 { c == '-' } else { c.is_ascii_digit() })) =>
+        {
+            Ok((PathBuf::from("/cleanup/ade-archives"), PathBuf::from(*name), "ADE", "Sauvegarde des données ADE"))
+        }
+        ["", "root", ".omniroute", "db_backups", name]
+            if name.starts_with("db_") && name.ends_with("_pre-migration.sqlite") && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) =>
+        {
+            Ok((Path::new(root).join("root"), PathBuf::from(".omniroute/db_backups").join(*name), "Omniroute", "Sauvegarde de la base avant migration"))
+        }
+        ["", "data", "disk_monitor.pre-rust-v2.db"] => Ok((PathBuf::from("/data"), PathBuf::from("disk_monitor.pre-rust-v2.db"), "Disk Monitor", "Sauvegarde de la base avant migration")),
+        _ => Err("Fichier hors des sauvegardes autorisées".into()),
+    }
+}
+
+pub fn inspect_backup(root: &str, target: &str) -> Result<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let (base, relative, project, label) = backup_location(root, target)?;
+    let base_metadata = std::fs::symlink_metadata(&base).map_err(|e| e.to_string())?;
+    if !base_metadata.is_dir() || base_metadata.file_type().is_symlink() {
+        return Err("Dossier des sauvegardes invalide".into());
+    }
+    let base_canonical = std::fs::canonicalize(&base).map_err(|e| e.to_string())?;
+    let parent = base.join(relative.parent().unwrap_or_else(|| Path::new("")));
+    let parent_canonical = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if !parent_canonical.starts_with(&base_canonical) {
+        return Err("La sauvegarde sort de son dossier autorisé".into());
+    }
+    let metadata = std::fs::symlink_metadata(base.join(&relative)).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.nlink() != 1 {
+        return Err("La sauvegarde n’est pas un fichier ordinaire indépendant".into());
+    }
+    Ok(json!({"path":target,"project":project,"label":label,"bytes":metadata.len(),"modified":metadata.mtime(),"modified_ns":metadata.mtime_nsec(),"inode":metadata.ino(),"device":metadata.dev()}))
+}
+
+pub fn backup_inventory(root: &str) -> Value {
+    let mut targets = vec!["/data/disk_monitor.pre-rust-v2.db".to_owned()];
+    if let Ok(entries) = std::fs::read_dir("/cleanup/ade-backups") {
+        for entry in entries.take(100).flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str() {
+                targets.push(format!("/var/backups/ade/{name}/dossiers.tar.zst"));
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/cleanup/ade-archives") {
+        for entry in entries.take(100).flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str() {
+                targets.push(format!("/backups/{name}"));
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(Path::new(root).join("root/.omniroute/db_backups")) {
+        for entry in entries.take(100).flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str() {
+                targets.push(format!("/root/.omniroute/db_backups/{name}"));
+            }
+        }
+    }
+    let mut rows: Vec<Value> = targets.into_iter().filter_map(|target| inspect_backup(root, &target).ok()).collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row["bytes"].as_u64().unwrap_or(0)));
+    rows.truncate(100);
+    json!(rows)
+}
+
+pub fn remove_backup(root: &str, target: &str) -> Result<String> {
+    use cap_std::{ambient_authority, fs::Dir};
+    let snapshot = inspect_backup(root, target)?;
+    let (base, relative, _, _) = backup_location(root, target)?;
+    let dir = Dir::open_ambient_dir(&base, ambient_authority()).map_err(|e| e.to_string())?;
+    dir.remove_file(&relative).map_err(|e| e.to_string())?;
+    Ok(json!({"path":target,"bytes":snapshot["bytes"],"message":"Sauvegarde supprimée"}).to_string())
 }
 
 pub async fn builders() -> Result<Vec<String>> {
@@ -280,8 +365,9 @@ pub async fn analysis(root: &str) -> Value {
         result
     };
     let (docker, builders, directories) = tokio::join!(docker, cache, directories);
-    json!({"docker":docker,"builders":builders,"directories":directories,
-        "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les tags de projet reposent sur les labels Compose disponibles ; l’usage par un fichier de configuration hors Docker ne peut pas être confirmé. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
+    let backups = backup_inventory(root);
+    json!({"docker":docker,"builders":builders,"directories":directories,"backups":backups,
+        "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les tags de projet reposent sur les labels Compose disponibles ; l’usage par un fichier de configuration hors Docker ne peut pas être confirmé. Les sauvegardes système dpkg ne sont pas proposées à la suppression. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
 }
 
 pub fn remove_scanned_directory(root: &str, target: &str) -> Result<String> {
@@ -417,6 +503,26 @@ pub fn cache_files(root: &str, delete: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_deletion_is_limited_to_known_regular_files() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("root/.omniroute/db_backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = "/root/.omniroute/db_backups/db_20260830_pre-migration.sqlite";
+        let file = dir.join("db_20260830_pre-migration.sqlite");
+        std::fs::write(&file, b"backup").unwrap();
+        assert_eq!(inspect_backup(root.to_str().unwrap(), target).unwrap()["bytes"], 6);
+        assert!(backup_location(root.to_str().unwrap(), "/var/backups/dpkg.status.0").is_err());
+        assert!(backup_location(root.to_str().unwrap(), "/data/disk_monitor.db").is_err());
+        assert!(backup_location(root.to_str().unwrap(), "/root/.omniroute/db_backups/../secret").is_err());
+        let link_target = "/root/.omniroute/db_backups/db_escape_pre-migration.sqlite";
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("db_escape_pre-migration.sqlite")).unwrap();
+        assert!(inspect_backup(root.to_str().unwrap(), link_target).is_err());
+        assert!(remove_backup(root.to_str().unwrap(), link_target).is_err());
+        assert!(remove_backup(root.to_str().unwrap(), target).is_ok());
+        assert!(!file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn sizes() {
         assert_eq!(size("1.5GB (30%)"), 1_500_000_000);

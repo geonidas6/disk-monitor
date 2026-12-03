@@ -24,7 +24,8 @@ pub fn catalog() -> Value {
         {"action":"pip","title":"Cache pip ancien","risk":"safe","description":"Fichiers non consultés et non modifiés depuis 7 jours."},
         {"action":"logs","title":"Journaux archivés","risk":"caution","description":"Vacuum natif systemd, conserve 200 Mo. Les anciennes traces supprimées ne sont pas récupérables."},
         {"action":"docker_containers","title":"Conteneurs arrêtés sélectionnés","risk":"danger","description":"Sélection explicite d’identifiants. La couche inscriptible sera perdue. Les volumes sont conservés."},
-        {"action":"docker_volumes","title":"Volumes détachés sélectionnés","risk":"danger","description":"Sélection explicite de noms : suppression définitive des données, même si un ancien projet les référence."}
+        {"action":"docker_volumes","title":"Volumes détachés sélectionnés","risk":"danger","description":"Sélection explicite de noms : suppression définitive des données, même si un ancien projet les référence."},
+        {"action":"backup_file","title":"Sauvegarde sélectionnée","risk":"danger","description":"Supprime définitivement une archive de sauvegarde identifiée et revérifiée. La restauration correspondante ne sera plus possible."}
     ])
 }
 pub fn safe(action: &str) -> bool {
@@ -70,12 +71,15 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         items.dedup_by(|a, b| a.action == b.action && a.target == b.target);
         let mut resources = Vec::new();
         for item in &items {
-            if !matches!(item.action.as_str(), "directory" | "docker_containers" | "docker_volumes" | "docker_builder" | "docker_image") {
+            if !matches!(item.action.as_str(), "directory" | "docker_containers" | "docker_volumes" | "docker_builder" | "docker_image" | "backup_file") {
                 return Err("Type de ressource interdit dans la sélection".into());
             }
-            validate_target(&item.target)?;
+            if !matches!(item.action.as_str(), "directory" | "backup_file") {
+                validate_target(&item.target)?;
+            }
             let snapshot = match item.action.as_str() {
                 "directory" => inspect_directory(&app.root, &item.target).await?,
+                "backup_file" => system::inspect_backup(&app.root, &item.target)?,
                 "docker_builder" => {
                     if !system::builders().await?.contains(&item.target) {
                         return Err(format!("Builder absent : {}", item.target).into());
@@ -102,6 +106,11 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
             return Err("Sélectionnez un seul dossier analysé".into());
         }
         details["resources"] = json!([inspect_directory(&app.root, &targets[0]).await?]);
+    } else if req.action == "backup_file" {
+        if targets.len() != 1 {
+            return Err("Sélectionnez une seule sauvegarde analysée".into());
+        }
+        details["resources"] = json!([system::inspect_backup(&app.root, &targets[0])?]);
     } else if req.action == "docker_builder" && !targets.is_empty() {
         if targets.len() != 1 || validate_target(&targets[0]).is_err() {
             return Err("Un seul nom de builder local est autorisé".into());
@@ -308,6 +317,7 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
             let saved = plan.details["resources"].as_array().and_then(|rows| rows.iter().find(|row| row["action"] == item.action && row["target"] == item.target));
             let current = match item.action.as_str() {
                 "directory" => inspect_directory(&app.root, &item.target).await,
+                "backup_file" => system::inspect_backup(&app.root, &item.target),
                 "docker_builder" => system::builders().await.and_then(|names| if names.contains(&item.target) { Ok(json!({"builder":item.target})) } else { Err("Builder absent depuis l’aperçu".into()) }),
                 _ => inspect(&item.action, &item.target).await,
             };
@@ -318,6 +328,7 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                     "docker_image" => system::run("docker", &["image", "rm", &item.target], 60).await,
                     "docker_builder" => system::run("docker", &["buildx", "prune", "--builder", &item.target, "--all", "--force", "--filter", "until=24h"], 300).await,
                     "directory" => system::remove_scanned_directory(&app.root, &item.target),
+                    "backup_file" => system::remove_backup(&app.root, &item.target),
                     _ => Err("Action interdite".into()),
                 },
                 (_, Err(error)) => Err(error),
@@ -325,10 +336,12 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
             };
             steps.push(step(&format!("{}:{}", item.action, item.target), result));
         }
-    } else if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes" | "docker_image" | "directory") {
+    } else if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes" | "docker_image" | "directory" | "backup_file") {
         for target in &plan.targets {
             let current = if plan.action == "directory" {
                 inspect_directory(&app.root, target).await
+            } else if plan.action == "backup_file" {
+                system::inspect_backup(&app.root, target)
             } else {
                 inspect(&plan.action, target).await
             };
@@ -350,6 +363,8 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                         system::run("docker", &["volume", "rm", target], 60).await
                     } else if plan.action == "docker_image" {
                         system::run("docker", &["image", "rm", target], 60).await
+                    } else if plan.action == "backup_file" {
+                        system::remove_backup(&app.root, target)
                     } else {
                         system::remove_scanned_directory(&app.root, target)
                     }
