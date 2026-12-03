@@ -456,6 +456,7 @@ async fn scheduler(app: Arc<App>) {
                 cleanup::Request {
                     action: "safe".into(),
                     targets: vec![],
+                    items: vec![],
                 },
             )
             .await?;

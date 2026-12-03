@@ -5,7 +5,7 @@ const views = {
   activity: ['Activité', 'CHAQUE ACTION LAISSE UNE TRACE', 'Retrouvez les résultats et les détails de vos nettoyages.'],
   settings: ['Paramètres', 'À VOTRE RYTHME', 'Configurez la surveillance et la planification du serveur.']
 };
-const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', docker_builder: 'Caches de construction Docker', docker_builder_prune_all: 'Purger tout le cache de build Docker', docker_images: 'Images Docker anciennes', docker_system_prune: 'Docker system prune', docker_system_prune_all: 'Docker system prune --all', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneur arrêté', docker_volumes: 'Volume détaché', directory: 'Dossier lourd', cronicle_redeploy: 'Synchronisation Cronicle' };
+const actionNames = { safe: 'Nettoyage prudent complet', docker_prune: 'Nettoyage prudent complet', batch: 'Suppression de la sélection', docker_builder: 'Caches de construction Docker', docker_builder_prune_all: 'Purger tout le cache de build Docker', docker_images: 'Images Docker anciennes', docker_image: 'Image Docker dangling', docker_system_prune: 'Docker system prune', docker_system_prune_all: 'Docker system prune --all', npm: 'Cache npm', pip: 'Cache pip', logs: 'Journaux archivés', docker_containers: 'Conteneur arrêté', docker_volumes: 'Volume détaché', directory: 'Dossier lourd', cronicle_redeploy: 'Synchronisation Cronicle' };
 const statuses = {ok:'Terminé',partial:'Partiel',error:'Échec',running:'En cours',interrupted:'Interrompu'};
 let token = sessionStorage.getItem('disk-token') || '', plan = null, currentView = 'overview';
 let historyRows = [], actionCatalog = [], refreshing = false, expiryTimer = null, toastTimer = null, executionBusy = false;
@@ -145,23 +145,25 @@ function commandFor(action,targets=[]){
   const target=targets[0]||'';
   if(action==='docker_containers')return 'docker container rm '+target;
   if(action==='docker_volumes')return 'docker volume rm '+target;
+  if(action==='docker_image')return 'docker image rm '+target;
   if(action==='directory'){const path='/host'+target;return 'rm -rf -- '+"'"+path.replaceAll("'","'\\''")+"'";}
   if(action==='docker_builder')return 'docker buildx prune --builder '+(target||'<tous les builders locaux>')+' --all --force --filter until=24h';
   return ({safe:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_prune:'docker buildx prune + docker image prune + nettoyage des caches npm/pip + vacuum des journaux',docker_images:'docker image prune --force --filter until=168h',docker_system_prune:'docker system prune --force',docker_system_prune_all:'docker system prune --all --force',docker_builder_prune_all:'docker builder prune --all --force',npm:'nettoyage contrôlé du cache npm',pip:'nettoyage contrôlé du cache pip',logs:'journalctl --vacuum-size=200M'})[action]||action;
 }
-async function getPlan(action,targets=[]) {
-  const preview=await api('/disks/cleanup/preview',{action,targets});
-  if(!token)return;plan=preview;const sensitive=['directory','docker_containers','docker_volumes','docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action);
+async function getPlan(action,targets=[],items=[]) {
+  const preview=await api('/disks/cleanup/preview',{action,targets,items});
+  if(!token)return;plan=preview;const sensitive=['batch','directory','docker_containers','docker_volumes','docker_image','docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action);
   $('preview').classList.toggle('dialog-danger',sensitive);$('planTitle').textContent=actionNames[plan.action]||'Aperçu du nettoyage';
   $('planDescription').textContent=plan.action==='directory'?'Suppression récursive définitive du dossier mesuré sur l’hôte. Vérifiez le chemin exact.':actionCatalog.find(a=>a.action===plan.action)?.description||'Vérifiez les ressources et confirmez votre choix.';
-  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='docker_system_prune_all'?'Docker supprimera les ressources inutilisées et toutes les images non utilisées. Les volumes seront conservés.':plan.action==='docker_builder_prune_all'?'Docker supprimera tout le cache de build inutilisé du builder par défaut. Les images, conteneurs, volumes et fichiers du projet seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
-  if(['directory','docker_containers','docker_volumes'].includes(plan.action)){summary.prepend(el('p','Cette cible sera supprimée définitivement. Vérifiez le chemin ou la ressource avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
-  else if(!['docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action))summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
+  const summary=$('planSummary');summary.replaceChildren(el('p',plan.action==='batch'?'Les ressources sélectionnées seront traitées une par une après une nouvelle vérification. Le résultat de chaque commande sera affiché.':plan.action==='docker_system_prune_all'?'Docker supprimera les ressources inutilisées et toutes les images non utilisées. Les volumes seront conservés.':plan.action==='docker_builder_prune_all'?'Docker supprimera tout le cache de build inutilisé du builder par défaut. Les images, conteneurs, volumes et fichiers du projet seront conservés.':'Seules les ressources admissibles selon la politique de nettoyage seront traitées.'));
+  if(plan.action==='batch'){const list=el('ul');for(const item of plan.items||[])list.append(el('li',(actionNames[item.action]||item.action)+' · '+item.target));summary.append(list);}
+  if(['directory','docker_containers','docker_volumes','docker_image'].includes(plan.action)){summary.prepend(el('p','Cette cible sera supprimée définitivement. Vérifiez le chemin ou la ressource avant de poursuivre.'));const list=el('ul');plan.targets.forEach(t=>list.append(el('li',t)));summary.append(list);}
+  else if(!['batch','docker_system_prune','docker_system_prune_all','docker_builder_prune_all'].includes(plan.action))summary.append(el('p','Aucun volume ni conteneur ne sera supprimé.'));
   if(plan.details?.estimate)summary.append(el('p',plan.details.estimate.files+' fichiers admissibles · '+bytes(plan.details.estimate.bytes)+' estimés.'));
   if(plan.details?.builders)summary.append(el('p','Builders analysés : '+plan.details.builders.join(', ')));
   summary.append(el('p','Le gain réel dépend des données admissibles au moment de l’exécution.'));
   $('planDetails').textContent=JSON.stringify(plan,null,2);$('confirmText').textContent='Pour confirmer, recopiez ce texte :';
-  $('terminalCommand').textContent='$ '+commandFor(plan.action,plan.targets);$('terminalResult').textContent='En attente de confirmation…';
+  $('terminalCommand').textContent=plan.action==='batch'?(plan.items||[]).map(item=>'$ '+commandFor(item.action,[item.target])).join('\n'):'$ '+commandFor(plan.action,plan.targets);$('terminalResult').textContent='En attente de confirmation…';
   $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent='Exécuter la commande';$('confirm').disabled=true;
   $('preview').querySelector('details').open=false;inlineError('planError','');
   clearInterval(expiryTimer);updateExpiry();expiryTimer=setInterval(updateExpiry,1000);$('preview').showModal();
@@ -178,26 +180,32 @@ async function analyze(){
   finally{$('analysisProgress').classList.add('hidden');$('analyze').disabled=false;}
 }
 function renderAnalysis(data){
-  const inventory=$('inventory');inventory.replaceChildren();$('analysisResults').classList.remove('hidden');$('analysisNote').textContent=data.note||'Les tailles Docker peuvent se recouper.';
+  const inventory=$('inventory');inventory.replaceChildren();$('analysisResults').classList.remove('hidden');$('analysisNote').textContent=data.note||'Les projets sont identifiés par les métadonnées Docker disponibles ; une configuration de projet peut exister sans conteneur associé.';
   const rows=[];
   const containers=data.docker?.containers;
-  if(Array.isArray(containers))for(const item of containers.filter(r=>/^(Exited|Created|Dead)/.test(r.Status||r.State||'')))rows.push({kind:'docker_containers',title:(item.Names||item.ID||'Conteneur'),detail:(item.ID||'')+' · '+(item.Status||item.State||'arrêté'),bytes:item.size_bytes||0,targets:[item.ID],risk:true});
+  if(Array.isArray(containers))for(const item of containers.filter(r=>/^(Exited|Created|Dead)/.test(r.Status||r.State||''))){const labels=String(item.Labels||'');const project=labels.match(/(?:^|,)com\.docker\.compose\.project=([^,]+)/)?.[1];rows.push({kind:'docker_containers',title:(item.Names||item.ID||'Conteneur'),detail:(item.ID||'')+' · '+(item.Status||item.State||'arrêté'),bytes:item.size_bytes||0,targets:[item.ID],risk:true,tags:[['Arrêté','caution'],[project?'Projet Compose · '+project:'Aucun projet Compose détecté','neutral'],['Suppression à vérifier','danger']]});}
   else inventory.append(el('p',containers?.error||'Inventaire des conteneurs indisponible.','form-error'));
   const volumes=data.docker?.unattached_volumes;
-  if(Array.isArray(volumes))for(const item of volumes)rows.push({kind:'docker_volumes',title:item.Name||'Volume',detail:(item.Driver||'local')+' · détaché, contenu à vérifier',bytes:item.size_bytes||0,targets:[item.Name],risk:true});
+  if(Array.isArray(volumes))for(const item of volumes){const labels=typeof item.Labels==='object'?item.Labels:{};const project=labels['com.docker.compose.project'];rows.push({kind:'docker_volumes',title:item.Name||'Volume',detail:(item.Driver||'local')+' · détaché, contenu à vérifier',bytes:item.size_bytes||0,targets:[item.Name],risk:true,tags:[['Détaché · données à vérifier','danger'],[project?'Projet Compose · '+project:'Aucun projet Compose détecté','neutral']]});}
   else inventory.append(el('p',volumes?.error||'Inventaire des volumes indisponible.','form-error'));
-  for(const builder of data.builders||[])if(builder.builder)rows.push({kind:'docker_builder',title:'Cache · '+builder.builder,detail:builder.error||'Cache inutilisé depuis plus de 24 h',bytes:builder.reclaimable_unshared_bytes||0,targets:[builder.builder],risk:false,disabled:!!builder.error});
+  const images=data.docker?.dangling_images;
+  if(Array.isArray(images))for(const item of images){const id=String(item.ID||'').replace(/^sha256:/,'');if(id)rows.push({kind:'docker_image',title:(item.Repository||'<image sans nom>')+':'+(item.Tag||'<sans tag>'),detail:id+' · image dangling',bytes:item.size_bytes||0,targets:[id],risk:true,tags:[['Non référencée par un conteneur','neutral'],['Usage par un fichier de projet non vérifiable','caution'],['Récupération après suppression non garantie','caution']]});}
+  else inventory.append(el('p',images?.error||'Inventaire des images indisponible.','form-error'));
+  for(const builder of data.builders||[])if(builder.builder)rows.push({kind:'docker_builder',title:'Cache · '+builder.builder,detail:builder.error||'Cache inutilisé depuis plus de 24 h',bytes:builder.reclaimable_unshared_bytes||0,targets:[builder.builder],risk:false,disabled:!!builder.error,tags:[['Cache de build','neutral'],['Pas une image ou un volume','neutral']]});
   const dirs=Array.isArray(data.directories)?data.directories:[];
   const scanRoots=new Set(['/tmp','/opt','/root','/var/lib','/var/log']);
   const protectedDirs=new Map([['/opt/disk-monitor','Application en cours'],['/root/.ssh','Clés d’accès protégées'],['/var/lib/docker','Géré par Docker'],['/var/lib/containerd','Géré par containerd'],['/var/lib/systemd','Répertoire système protégé'],['/var/lib/dpkg','Base des paquets système'],['/var/lib/apt','Données APT système'],['/var/lib/ucf','Données système protégées'],['/var/log/journal','Géré par journald']]);
-  for(const dir of dirs.filter(r=>!r.error&&r.path&&!scanRoots.has(r.path))){const protection=protectedDirs.get(dir.path);rows.push({kind:'directory',title:dir.path,detail:protection|| (dir.partial?'Mesure partielle · revalidation requise':'Suppression définitive · confirmer le chemin'),bytes:dir.bytes||0,targets:[dir.path],risk:true,readonly:!!protection});}
+  for(const dir of dirs.filter(r=>!r.error&&r.path&&!scanRoots.has(r.path))){const protection=protectedDirs.get(dir.path);rows.push({kind:'directory',title:dir.path,detail:protection|| (dir.partial?'Mesure partielle · revalidation requise':'Suppression définitive · confirmer le chemin'),bytes:dir.bytes||0,targets:[dir.path],risk:true,readonly:!!protection,tags:[[protection?'Protégé':'Dossier à vérifier',protection?'neutral':'danger'],['Usage par un projet non vérifiable','caution']]});}
   rows.sort((a,b)=>b.bytes-a.bytes);$('analysisCount').textContent=rows.length+' éléments';
   if(!rows.length)inventory.append(empty('Rien à nettoyer ici.','L’analyse n’a trouvé aucune ressource supprimable.'));
-  for(const item of rows){const row=el('article',undefined,'scan-row'),body=el('div',undefined,'scan-copy');body.append(el('strong',item.title),el('small',item.detail));const size=el('strong',bytes(item.bytes),'scan-size');row.append(icon(item.kind==='directory'?'folder':item.kind==='docker_volumes'?'box':'spark'),body,size);
+  const selection=el('div',undefined,'selection-footer');const selectionCount=el('span','0 ressource sélectionnée');const selectionButton=el('button','Exécuter la sélection','button danger-button');selectionButton.type='button';selectionButton.disabled=true;const selected=[];selectionButton.onclick=()=>getPlan('batch',[],selected.map(x=>({...x})));selection.append(selectionCount,selectionButton);
+  for(const item of rows){const row=el('article',undefined,'scan-row'),body=el('div',undefined,'scan-copy');body.append(el('strong',item.title),el('small',item.detail));if(item.tags?.length){const tags=el('div',undefined,'scan-tags');for(const [text,tone] of item.tags)tags.append(badge(text,tone));body.append(tags);}const size=el('strong',bytes(item.bytes),'scan-size');row.append(icon(item.kind==='directory'?'folder':item.kind==='docker_volumes'?'box':'spark'),body,size);
+    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='scan-select';checkbox.setAttribute('aria-label','Sélectionner '+item.title);checkbox.disabled=!!(item.disabled||item.readonly);checkbox.onchange=()=>{if(checkbox.checked){if(selected.length>=100){checkbox.checked=false;note('La sélection est limitée à 100 éléments.',true);return;}selected.push({action:item.kind,target:item.targets[0]});}else{const index=selected.findIndex(x=>x.action===item.kind&&x.target===item.targets[0]);if(index>=0)selected.splice(index,1);}const count=selected.length;selectionCount.textContent=count+' ressource'+(count===1?'':'s')+' sélectionnée'+(count===1?'':'s');selectionButton.textContent=count?'Exécuter la sélection ('+count+')':'Exécuter la sélection';selectionButton.disabled=!count;};row.prepend(checkbox);
     if(item.readonly)row.append(badge('Protégé','neutral'));
     else {const button=el('button','Ouvrir le terminal','button '+(item.risk?'danger-button':'secondary'));button.type='button';button.disabled=!!item.disabled;button.onclick=()=>busy(button,()=>getPlan(item.kind,item.targets));row.append(button);}
     inventory.append(row);
   }
+  if(rows.length)inventory.append(selection);
   const warning=el('div',undefined,'info-banner warning');warning.append(icon('info'),el('p','La suppression d’un dossier est définitive et son contenu ne peut pas être restauré. Les répertoires Docker, containerd, systemd, APT et journald, les clés SSH et l’application en cours sont protégés.'));inventory.append(warning);
 }
 

@@ -38,6 +38,13 @@ pub struct Request {
     pub action: String,
     #[serde(default)]
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<BatchItem>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BatchItem {
+    pub action: String,
+    pub target: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -47,12 +54,41 @@ pub struct Plan {
     pub expires: u64,
     pub confirmation: String,
     pub details: Value,
+    #[serde(default)]
+    pub items: Vec<BatchItem>,
 }
 
 pub async fn preview(app: &App, req: Request) -> Result<Plan> {
     let mut details = json!({"policy":"Les ressources sont revérifiées à l’exécution. Estimation ≠ gain garanti."});
     let mut targets = req.targets;
-    if matches!(req.action.as_str(), "docker_system_prune" | "docker_system_prune_all" | "docker_builder_prune_all") {
+    let mut items = req.items;
+    if req.action == "batch" {
+        if !targets.is_empty() || items.is_empty() || items.len() > 100 {
+            return Err("Sélectionnez entre 1 et 100 ressources".into());
+        }
+        items.sort_by(|a, b| (&a.action, &a.target).cmp(&(&b.action, &b.target)));
+        items.dedup_by(|a, b| a.action == b.action && a.target == b.target);
+        let mut resources = Vec::new();
+        for item in &items {
+            if !matches!(item.action.as_str(), "directory" | "docker_containers" | "docker_volumes" | "docker_builder" | "docker_image") {
+                return Err("Type de ressource interdit dans la sélection".into());
+            }
+            validate_target(&item.target)?;
+            let snapshot = match item.action.as_str() {
+                "directory" => inspect_directory(&app.root, &item.target).await?,
+                "docker_builder" => {
+                    if !system::builders().await?.contains(&item.target) {
+                        return Err(format!("Builder absent : {}", item.target).into());
+                    }
+                    json!({"builder":item.target})
+                }
+                _ => inspect(&item.action, &item.target).await?,
+            };
+            resources.push(json!({"action":item.action,"target":item.target,"snapshot":snapshot}));
+        }
+        details["resources"] = json!(resources);
+        details["policy"] = json!("Chaque ressource est revérifiée juste avant son traitement. Les suppressions peuvent réussir partiellement ; le résultat est affiché pour chaque élément.");
+    } else if matches!(req.action.as_str(), "docker_system_prune" | "docker_system_prune_all" | "docker_builder_prune_all") {
         if !targets.is_empty() {
             return Err("Cette action ne prend pas de cibles".into());
         }
@@ -76,7 +112,7 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         }
         details["builders"] = json!([targets[0]]);
     } else if !safe(&req.action) {
-        if !matches!(req.action.as_str(), "docker_containers" | "docker_volumes") {
+        if !matches!(req.action.as_str(), "docker_containers" | "docker_volumes" | "docker_image") {
             return Err("Action non prise en charge".into());
         }
         if targets.is_empty() || targets.len() > 100 {
@@ -110,6 +146,8 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
     let id = uuid::Uuid::new_v4().to_string();
     let confirmation = if req.action == "directory" {
         format!("SUPPRIMER {}", targets.join(","))
+    } else if req.action == "batch" {
+        format!("EXÉCUTER {} ACTIONS", items.len())
     } else if req.action == "docker_system_prune_all" {
         "PURGER DOCKER ET IMAGES".to_owned()
     } else if req.action == "docker_system_prune" {
@@ -128,6 +166,7 @@ pub async fn preview(app: &App, req: Request) -> Result<Plan> {
         expires: now() + 600,
         confirmation,
         details,
+        items,
     };
     let conn = app.db()?;
     conn.execute("DELETE FROM cleanup_plans WHERE expires < ?1", [now()])
@@ -211,6 +250,14 @@ async fn inspect(action: &str, target: &str) -> Result<Value> {
             return Err(format!("Conteneur actif ou état non admissible : {target}"));
         }
         Ok(json!({"id":target,"name":v["Name"],"state":status,"mounts":v["Mounts"]}))
+    } else if action == "docker_image" {
+        if target.len() != 64 || !target.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Identifiant complet de l’image requis".into());
+        }
+        let out = system::run("docker", &["image", "ls", "--filter", "dangling=true", "--no-trunc", "--format", "json"], 30).await?;
+        let rows = system::lines_json(&out)?;
+        let image = rows.iter().find(|row| row["ID"].as_str().is_some_and(|id| id.ends_with(target) || id.trim_start_matches("sha256:") == target)).ok_or_else(|| "Image absente ou non admissible : elle n’est plus dangling".to_owned())?;
+        Ok(json!({"id":target,"repository":image["Repository"],"tag":image["Tag"],"size":image["Size"],"dangling":true}))
     } else {
         let out = system::run(
             "docker",
@@ -256,7 +303,29 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
         id
     };
     let mut steps = Vec::new();
-    if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes" | "directory") {
+    if plan.action == "batch" {
+        for item in &plan.items {
+            let saved = plan.details["resources"].as_array().and_then(|rows| rows.iter().find(|row| row["action"] == item.action && row["target"] == item.target));
+            let current = match item.action.as_str() {
+                "directory" => inspect_directory(&app.root, &item.target).await,
+                "docker_builder" => system::builders().await.and_then(|names| if names.contains(&item.target) { Ok(json!({"builder":item.target})) } else { Err("Builder absent depuis l’aperçu".into()) }),
+                _ => inspect(&item.action, &item.target).await,
+            };
+            let result = match (saved, current) {
+                (Some(saved), Ok(current)) if saved["snapshot"] == current => match item.action.as_str() {
+                    "docker_containers" => system::run("docker", &["container", "rm", &item.target], 60).await,
+                    "docker_volumes" => system::run("docker", &["volume", "rm", &item.target], 60).await,
+                    "docker_image" => system::run("docker", &["image", "rm", &item.target], 60).await,
+                    "docker_builder" => system::run("docker", &["buildx", "prune", "--builder", &item.target, "--all", "--force", "--filter", "until=24h"], 300).await,
+                    "directory" => system::remove_scanned_directory(&app.root, &item.target),
+                    _ => Err("Action interdite".into()),
+                },
+                (_, Err(error)) => Err(error),
+                _ => Err("Ressource modifiée depuis l’aperçu : aucun changement effectué".into()),
+            };
+            steps.push(step(&format!("{}:{}", item.action, item.target), result));
+        }
+    } else if matches!(plan.action.as_str(), "docker_containers" | "docker_volumes" | "docker_image" | "directory") {
         for target in &plan.targets {
             let current = if plan.action == "directory" {
                 inspect_directory(&app.root, target).await
@@ -279,6 +348,8 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
                         system::run("docker", &["container", "rm", target], 60).await
                     } else if plan.action == "docker_volumes" {
                         system::run("docker", &["volume", "rm", target], 60).await
+                    } else if plan.action == "docker_image" {
+                        system::run("docker", &["image", "rm", target], 60).await
                     } else {
                         system::remove_scanned_directory(&app.root, target)
                     }

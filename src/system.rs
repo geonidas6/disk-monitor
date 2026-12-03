@@ -221,7 +221,7 @@ pub async fn analysis(root: &str) -> Value {
         };
         json!({"containers":containers,
             "unattached_volumes":volumes,
-            "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|v|json!(v))})
+            "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|mut rows|{for row in &mut rows {row["size_bytes"]=json!(size(row["Size"].as_str().unwrap_or("")));}json!(rows)})})
     };
     let cache = async {
         let mut result = Vec::new();
@@ -281,7 +281,7 @@ pub async fn analysis(root: &str) -> Value {
     };
     let (docker, builders, directories) = tokio::join!(docker, cache, directories);
     json!({"docker":docker,"builders":builders,"directories":directories,
-        "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
+        "note":"Les tailles Docker partagent des couches : ne pas additionner aveuglément. Un volume sans conteneur peut contenir des données importantes. Les tags de projet reposent sur les labels Compose disponibles ; l’usage par un fichier de configuration hors Docker ne peut pas être confirmé. Les répertoires signalés par une erreur ont une mesure partielle : leur taille affichée est un minimum."})
 }
 
 pub fn remove_scanned_directory(root: &str, target: &str) -> Result<String> {
