@@ -165,7 +165,7 @@ async function getPlan(action,targets=[],items=[]) {
   summary.append(el('p','Le gain réel dépend des données admissibles au moment de l’exécution.'));
   $('planDetails').textContent=JSON.stringify(plan,null,2);$('confirmText').textContent='Pour confirmer, recopiez ce texte :';
   $('terminalCommand').textContent=plan.action==='batch'?(plan.items||[]).map(item=>'$ '+commandFor(item.action,[item.target])).join('\n'):'$ '+commandFor(plan.action,plan.targets);$('terminalResult').textContent='En attente de confirmation…';
-  $('confirmationHint').textContent=plan.confirmation;$('confirmation').value='';$('confirm').textContent='Exécuter la commande';$('confirm').disabled=true;
+  $('confirmationHint').textContent=plan.confirmation;$('copyConfirmation').disabled=false;$('copyStatus').textContent='';$('confirmation').value='';$('confirm').textContent='Exécuter la commande';$('confirm').disabled=true;
   $('preview').querySelector('details').open=false;inlineError('planError','');
   clearInterval(expiryTimer);updateExpiry();expiryTimer=setInterval(updateExpiry,1000);$('preview').showModal();
 }
@@ -230,22 +230,35 @@ $('refresh').onclick=e=>busy(e.currentTarget,refresh);$('analyze').onclick=e=>bu
 $('cancel').onclick=closePreview;$('closePreview').onclick=closePreview;
 $('preview').addEventListener('cancel',e=>{e.preventDefault();closePreview();});
 $('confirmation').oninput=validateConfirmation;
+$('copyConfirmation').onclick=async()=>{
+  if(!plan||executionBusy)return;
+  const phrase=plan.confirmation;
+  try{
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(phrase);
+    else {
+      const field=document.createElement('textarea');field.value=phrase;field.style.cssText='position:fixed;left:-9999px';document.body.append(field);field.select();
+      try{if(!document.execCommand('copy'))throw Error('Copie indisponible');}finally{field.remove();}
+    }
+    $('copyStatus').textContent='Texte copié. Collez-le dans le champ ci-dessous.';
+    $('confirmation').focus();
+  }catch{ $('copyStatus').textContent='Copie impossible. Sélectionnez le texte et copiez-le manuellement.'; }
+};
 $('confirm').onclick=async()=>{
   if($('confirm').disabled||!plan)return;
   await busy($('confirm'),async()=>{
-    executionBusy=true;$('cancel').disabled=true;$('closePreview').disabled=true;$('confirmation').disabled=true;clearInterval(expiryTimer);
+    executionBusy=true;$('cancel').disabled=true;$('closePreview').disabled=true;$('copyConfirmation').disabled=true;$('confirmation').disabled=true;clearInterval(expiryTimer);
     try{
       const result=await api('/disks/cleanup/execute',{plan_id:plan.id,confirmation:$('confirmation').value});
       const steps=result.details?.steps||[];
       const transcript=steps.map(s=>(s.ok?'✓ ':'✗ ')+(actionNames[s.step]||s.step)+'\n'+(s.output||s.error||'Terminé')).join('\n\n');
       const refreshInventory=!$('analysisResults').classList.contains('hidden');
       $('terminalResult').textContent=(result.ok?'[OK] ':'[ERREUR] ')+(result.ok?'Commande terminée.':'Certaines étapes ont échoué.')+'\nEspace libéré : '+bytes(result.freed)+'\n\n'+(transcript||JSON.stringify(result.details||{},null,2));
-      plan=null;$('confirm').disabled=true;$('confirmation').value='';$('confirmationHint').textContent='Commande exécutée';$('planExpiry').textContent='Consultez le résultat ci-dessus. L’historique est conservé dans Activité.';
+      plan=null;$('confirm').disabled=true;$('copyConfirmation').disabled=true;$('confirmation').value='';$('confirmationHint').textContent='Commande exécutée';$('copyStatus').textContent='';$('planExpiry').textContent='Consultez le résultat ci-dessus. L’historique est conservé dans Activité.';
       note(result.ok?'Commande terminée · '+bytes(result.freed)+' libérés.':'Commande partiellement exécutée. Consultez le terminal.',!result.ok);
       refresh().catch(e=>note(e.message,true));
       if(refreshInventory)window.setTimeout(()=>analyze().catch(()=>{}),0);
     }
-    finally{executionBusy=false;$('cancel').disabled=false;$('closePreview').disabled=false;$('confirmation').disabled=false;}
+    finally{executionBusy=false;$('cancel').disabled=false;$('closePreview').disabled=false;$('copyConfirmation').disabled=!plan;$('confirmation').disabled=false;}
   },'planError');validateConfirmation();
 };
 $('policyForm').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{await api('/admin/policy',{enabled:$('enabled').checked,threshold:Number($('threshold').value),interval_minutes:Number($('interval').value)});note('Vos préférences de surveillance sont enregistrées.');});};
