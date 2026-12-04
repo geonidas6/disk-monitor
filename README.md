@@ -8,6 +8,8 @@ Interface claire, navigation inférieure sur téléphone et barre latérale sur 
 
 Chaque action ouvre une console intégrée à sortie contrôlée : la commande autorisée est affichée, un aperçu serveur à usage unique est préparé, puis une confirmation exacte est requise. Elle ne fournit pas de shell arbitraire. Après analyse, plusieurs conteneurs arrêtés, images dangling, volumes détachés, sauvegardes identifiées, caches de builders et dossiers mesurés peuvent être sélectionnés et traités dans un même plan ; chaque ressource est revérifiée avant sa commande. Les tags signalent l’état Docker et les labels Compose détectés, mais ne peuvent pas confirmer l’usage par un fichier de projet hors Docker. Aucun nettoyage ne démarre à la connexion. CSS et JavaScript sont servis par Rust sous `/assets/`, sans dépendance externe, et embarqués dans le binaire : reconstruire l’image après toute modification de `static/`.
 
+Une image `<none>:<none>` peut encore être utilisée par un conteneur. L’analyse affiche son identifiant et les conteneurs qui la référencent ; sa suppression individuelle est désactivée tant qu’un conteneur l’utilise ou que cette vérification est indisponible. Le serveur revérifie les références à l’aperçu et juste avant l’exécution.
+
 Tests de navigateur : `NODE_PATH=/chemin/vers/node_modules node tests/ui.cjs`, avec Playwright et Chromium installés. Ils utilisent des réponses API simulées (aucune suppression réelle) et vérifient les écrans 320, 390, 768 et 1440 pixels. Captures dans `/tmp/disk-monitor-ui` (configurable avec UI_ARTIFACTS).
 
 ## Installation

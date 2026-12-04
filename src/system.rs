@@ -8,6 +8,51 @@ use tokio::{io::AsyncReadExt, process::Command, task::JoinSet};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+pub struct ContainerImageRef {
+    pub container_id: String,
+    pub image_id: String,
+    pub name: String,
+    pub status: String,
+}
+
+fn parse_container_image_ref(line: &str) -> Result<ContainerImageRef> {
+    let fields: Vec<_> = line.split('|').collect();
+    if fields.len() != 4
+        || fields[0].len() != 64
+        || !fields[0].chars().all(|c| c.is_ascii_hexdigit())
+        || fields[1].trim_start_matches("sha256:").len() != 64
+        || !fields[1].trim_start_matches("sha256:").chars().all(|c| c.is_ascii_hexdigit())
+        || fields[2].is_empty()
+        || fields[3].is_empty()
+    {
+        return Err("Référence d’image Docker impossible à interpréter".into());
+    }
+    Ok(ContainerImageRef {
+        container_id: fields[0].to_owned(),
+        image_id: fields[1].trim_start_matches("sha256:").to_owned(),
+        name: fields[2].trim_start_matches('/').to_owned(),
+        status: fields[3].to_owned(),
+    })
+}
+
+pub async fn container_image_references() -> Result<Vec<ContainerImageRef>> {
+    let ids = run("docker", &["ps", "-a", "-q", "--no-trunc"], 30).await?;
+    let ids: Vec<_> = ids.lines().filter(|id| !id.is_empty()).collect();
+    let mut references = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(100) {
+        let mut args = vec!["inspect", "--type", "container", "--format", "{{.Id}}|{{.Image}}|{{.Name}}|{{.State.Status}}"];
+        args.extend_from_slice(chunk);
+        let output = run("docker", &args, 30).await?;
+        for line in output.lines() {
+            references.push(parse_container_image_ref(line)?);
+        }
+        if output.lines().count() != chunk.len() {
+            return Err("Inventaire des références Docker incomplet".into());
+        }
+    }
+    Ok(references)
+}
+
 // No shell, bounded output, explicit timeout, child killed on cancellation.
 pub async fn run(program: &str, args: &[&str], seconds: u64) -> Result<String> {
     let (out, error) = capture(program, args, seconds).await?;
@@ -268,7 +313,7 @@ pub async fn stats(root: &str) -> Result<Value> {
 
 pub async fn analysis(root: &str) -> Value {
     let docker = async {
-        let (c, v, i) = tokio::join!(
+        let (c, v, i, references) = tokio::join!(
             run(
                 "docker",
                 &["ps", "-a", "--size", "--no-trunc", "--format", "json"],
@@ -298,7 +343,8 @@ pub async fn analysis(root: &str) -> Value {
                     "json"
                 ],
                 30
-            )
+            ),
+            container_image_references()
         );
         let containers = c.and_then(|s| lines_json(&s)).map_or_else(|e| json!({"error":e}), |mut rows| {
             for row in &mut rows {
@@ -335,7 +381,23 @@ pub async fn analysis(root: &str) -> Value {
         };
         json!({"containers":containers,
             "unattached_volumes":volumes,
-            "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|mut rows|{for row in &mut rows {row["size_bytes"]=json!(size(row["Size"].as_str().unwrap_or("")));}json!(rows)})})
+            "dangling_images":i.and_then(|s|lines_json(&s)).map_or_else(|e|json!({"error":e}),|mut rows|{
+                for row in &mut rows {
+                    row["size_bytes"] = json!(size(row["Size"].as_str().unwrap_or("")));
+                    let id = row["ID"].as_str().unwrap_or("").trim_start_matches("sha256:").to_owned();
+                    match &references {
+                        Ok(refs) => {
+                            row["usage_known"] = json!(true);
+                            row["used_by"] = json!(refs.iter().filter(|r| r.image_id == id).map(|r| json!({"id":r.container_id,"name":r.name,"status":r.status})).collect::<Vec<_>>());
+                        }
+                        Err(error) => {
+                            row["usage_known"] = json!(false);
+                            row["usage_error"] = json!(error);
+                        }
+                    }
+                }
+                json!(rows)
+            })})
     };
     let cache = async {
         let mut result = Vec::new();
@@ -532,6 +594,17 @@ pub fn cache_files(root: &str, delete: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn docker_image_references_use_inspected_image_ids() {
+        let container_id = "a".repeat(64);
+        let image_id = "b".repeat(64);
+        let reference = parse_container_image_ref(&format!("{container_id}|sha256:{image_id}|/service-1|running")).unwrap();
+        assert_eq!(reference.container_id, container_id);
+        assert_eq!(reference.image_id, image_id);
+        assert_eq!(reference.name, "service-1");
+        assert_eq!(reference.status, "running");
+        assert!(parse_container_image_ref("incomplete").is_err());
+    }
     #[test]
     fn backup_deletion_is_limited_to_known_regular_files() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

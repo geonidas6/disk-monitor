@@ -266,6 +266,12 @@ async fn inspect(action: &str, target: &str) -> Result<Value> {
         let out = system::run("docker", &["image", "ls", "--filter", "dangling=true", "--no-trunc", "--format", "json"], 30).await?;
         let rows = system::lines_json(&out)?;
         let image = rows.iter().find(|row| row["ID"].as_str().is_some_and(|id| id.ends_with(target) || id.trim_start_matches("sha256:") == target)).ok_or_else(|| "Image absente ou non admissible : elle n’est plus dangling".to_owned())?;
+        let references = system::container_image_references().await?;
+        let users: Vec<_> = references.iter().filter(|reference| reference.image_id == target).collect();
+        if !users.is_empty() {
+            let names = users.iter().map(|reference| format!("{} ({})", reference.name, reference.status)).collect::<Vec<_>>().join(", ");
+            return Err(format!("Image utilisée par un conteneur : {names}. Supprimez d’abord ce conteneur si son projet n’en a plus besoin."));
+        }
         Ok(json!({"id":target,"repository":image["Repository"],"tag":image["Tag"],"size":image["Size"],"dangling":true}))
     } else {
         let out = system::run(
