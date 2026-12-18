@@ -21,7 +21,9 @@ chmod +x deploy.sh
 ./deploy.sh
 ```
 
-Le script vérifie Docker/Compose, propose de créer le réseau externe `proxy_net` s'il manque, puis demande l'e-mail et le mot de passe admin de façon interactive sur une installation vierge. Il crée `.env` avec des secrets aléatoires et des permissions privées, valide la configuration Compose, construit l'image et démarre le service. Le mot de passe doit contenir au moins 12 caractères. Lors des mises à jour, il réutilise le `.env` et le volume existants : les comptes et données sont conservés. Les bind mounts de `docker-compose.yml` correspondent à ce VPS ; adapte-les sur un autre serveur. Ne publie jamais `.env` ni les sauvegardes SQLite.
+Le script vérifie Docker/Compose, propose de créer le réseau externe `proxy_net` s'il manque, puis demande l'e-mail et le mot de passe admin de façon interactive sur une installation vierge. Il crée `.env` avec des secrets aléatoires et des permissions privées, valide la configuration Compose, construit l'image et attend le healthcheck du service. Le mot de passe doit contenir au moins 12 caractères. Lors des mises à jour, il réutilise le `.env` et le volume existants : les comptes et données sont conservés. Les bind mounts de `docker-compose.yml` correspondent à ce VPS ; adapte-les sur un autre serveur. Ne publie jamais `.env` ni les sauvegardes SQLite.
+
+Le dépôt occupe très peu de place. L'image Docker contient le binaire Rust, Docker CLI, Buildx et `journalctl`, nécessaires aux contrôles et nettoyages proposés. Le cache de construction Docker est partagé entre projets : `docker system df` le mesure globalement, sans l'attribuer à Disk Monitor. L'interface permet de supprimer les caches inutilisés après aperçu et confirmation ; conserver les volumes de données et les images des conteneurs actifs.
 
 La migration crée `/data/disk_monitor.pre-rust-v2.db` via l’API de sauvegarde SQLite avant modification. Les anciennes tables et l’historique restent présents. Les anciennes routes de nettoyage manuelles exigent désormais un aperçu.
 

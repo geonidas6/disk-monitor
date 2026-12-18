@@ -35,6 +35,6 @@ else
   unset pw
 fi
 docker compose config --quiet
-docker compose up -d --build
+docker compose up -d --build --wait --wait-timeout 180
 printf '\nÉtat du déploiement :\n'
 docker compose ps
