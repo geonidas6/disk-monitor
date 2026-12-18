@@ -480,6 +480,14 @@ pub async fn execute(app: &App, plan: Plan, actor: &str) -> Result<Value> {
             ],
         )
         .map_err(|e| e.to_string())?;
+    // Keep long-running automatic/manual operation from growing the SQLite
+    // history without bound. The newest 500 records remain available.
+    app.db()?
+        .execute(
+            "DELETE FROM cleanup_history WHERE id NOT IN (SELECT id FROM cleanup_history ORDER BY id DESC LIMIT 500)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
     Ok(json!({"ok":ok,"action":plan.action,"freed":freed,"reported_freed":reported_freed,"details":details}))
 }
 fn reported_reclaimed(steps: &[Value]) -> u64 {

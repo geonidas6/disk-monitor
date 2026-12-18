@@ -14,13 +14,14 @@ Tests de navigateur : `NODE_PATH=/chemin/vers/node_modules node tests/ui.cjs`, a
 
 ## Installation
 
-Depuis ce répertoire, reconstruire et démarrer le service avec :
+Depuis ce répertoire, lancer le déploiement guidé :
 
 ```bash
-/bin/bash -lc 'env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker --host=unix:///var/run/docker.sock compose up -d --build'
+chmod +x deploy.sh
+./deploy.sh
 ```
 
-Le build exécute les tests et utilise Cargo.lock. Réseau externe `proxy_net` requis. Les bind mounts dans compose correspondent à ce VPS ; adapter les chemins sur un autre serveur. Pour une installation vierge, définir ADMIN_EMAIL et ADMIN_PASSWORD (12 caractères minimum) dans .env. Les comptes existants sont conservés, aucun compte par défaut n’est créé. JWT_SECRET et INTERNAL_TOKEN doivent être aléatoires, 32 caractères minimum ; sinon des secrets sont générés et persistés en base. Ne jamais publier .env ou les sauvegardes SQLite.
+Le script vérifie Docker/Compose, propose de créer le réseau externe `proxy_net` s'il manque, puis demande l'e-mail et le mot de passe admin de façon interactive sur une installation vierge. Il crée `.env` avec des secrets aléatoires et des permissions privées, valide la configuration Compose, construit l'image et démarre le service. Le mot de passe doit contenir au moins 12 caractères. Lors des mises à jour, il réutilise le `.env` et le volume existants : les comptes et données sont conservés. Les bind mounts de `docker-compose.yml` correspondent à ce VPS ; adapte-les sur un autre serveur. Ne publie jamais `.env` ni les sauvegardes SQLite.
 
 La migration crée `/data/disk_monitor.pre-rust-v2.db` via l’API de sauvegarde SQLite avant modification. Les anciennes tables et l’historique restent présents. Les anciennes routes de nettoyage manuelles exigent désormais un aperçu.
 
